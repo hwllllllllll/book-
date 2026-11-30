@@ -1681,59 +1681,66 @@ if tab3:
         st.write("---")
       # ==================== 第二阶段：等待发货 ====================
         st.subheader("⏳ 第二阶段：等待官方发货汇总")
-        st.info("📦 这里显示的是你【已经向官方下单】但还没发货的预售款。可依書款查看待處理數量。")
-        
-        # 🎯 筛选预售且状态为“我方已下单”的需求
-        presale_shipping_df = df[(df["stock_type"] == "预售") & (df["status"] == "我方已下单")].copy()
-        
+        st.info("📦 按采购来源、原包裹与订单逐笔勾选。不同地方下单的同款书可以分别标记官方发货。")
+
+        presale_shipping_df = df[
+            (df["stock_type"] == "预售") & (df["status"] == "我方已下单")
+        ].copy()
+
         if not presale_shipping_df.empty:
-            group_cols = ["book_name", "purchase_vendor"]
-            shipping_summary = presale_shipping_df.groupby(group_cols).agg(
-                等待发货数量=("id", "count"),
-                买家列表=("buyer_name", lambda x: ", ".join(set(str(i) for i in x if i))),
-                原始订单ids=("id", lambda x: list(x))
-            ).reset_index()
-            
-            # 按发货时间排序，越早发货的排在越前面
-            shipping_summary = shipping_summary.sort_values(by="等待发货数量", ascending=False)
-            
-            shipping_summary = shipping_summary.rename(columns={
-                "book_name": "📖 预售书名",
-                "purchase_vendor": "下單平台",
-                "等待发货数量": "⏳ 苦等发货本数"
+            presale_shipping_df["_source_package"] = presale_shipping_df["package_id"].fillna("").replace("", "未分包裹")
+            presale_shipping_df["_source_vendor"] = presale_shipping_df["purchase_vendor"].fillna("").replace("", "未记录")
+            shipping_rows = presale_shipping_df[
+                ["id", "book_name", "buyer_name", "_source_vendor", "_source_package"]
+            ].copy().reset_index(drop=True)
+            shipping_rows.insert(0, "标记已发货", False)
+            shipping_rows = shipping_rows.rename(columns={
+                "id": "订单ID", "book_name": "📖 预售书名",
+                "buyer_name": "买家", "_source_vendor": "下單平台",
+                "_source_package": "原包裹"
             })
-            
-            shipping_summary.insert(0, "标记已发货", False)
-            cols_order_ship = ["标记已发货", "⏳ 苦等发货本数", "📖 预售书名", "下單平台", "买家列表"]
-            available_ship_cols = [c for c in cols_order_ship if c in shipping_summary.columns]
-            
             edited_shipping = st.data_editor(
-                shipping_summary[available_ship_cols],
+                shipping_rows,
                 column_config={
                     "标记已发货": st.column_config.CheckboxColumn("勾选已发货", default=False),
-                    "⏳ 苦等发货本数": st.column_config.NumberColumn("⏳ 待发本数", format="%d 本")
+                    "订单ID": st.column_config.NumberColumn("订单ID", format="%d"),
                 },
-                disabled=["⏳ 苦等发货本数", "📖 预售书名", "下單平台", "买家列表"],
+                disabled=["订单ID", "📖 预售书名", "买家", "下單平台", "原包裹"],
+                hide_index=True,
                 use_container_width=True,
-                key="shipping_summary_editor"
+                key="shipping_order_editor_" + hashlib.sha1(
+                    ",".join(shipping_rows["订单ID"].astype(str)).encode("utf-8")
+                ).hexdigest()[:12],
             )
-            
-            selected_shipping_rows = edited_shipping[edited_shipping["标记已发货"] == True]
-            
-            if not selected_shipping_rows.empty:
-                st.markdown(f"#### 📦 已勾选 **{len(selected_shipping_rows)}** 款，官方终于发货啦！")
-                
-                if st.button("🚀 批量标记为【官方已发货】", type="primary", key="btn_confirm_shipping"):
-                    all_ship_ids = []
-                    for _, row in selected_shipping_rows.iterrows():
-                        matched_idx = row.name
-                        orig_ids = shipping_summary.loc[matched_idx, "原始订单ids"]
-                        all_ship_ids.extend(orig_ids)
-                        
-                    batch_update_orders(all_ship_ids, {"status": "官方已发货"})
+            selected_ids = edited_shipping.loc[edited_shipping["标记已发货"], "订单ID"].astype(int).tolist()
+
+            if selected_ids:
+                st.caption(f"已选 {len(selected_ids)} 笔。标记时会单独生成本次发货包裹，未发货的订单留在原包裹。")
+                if st.button("🚀 将所选订单标记为【官方已发货】", type="primary", key="btn_confirm_shipping_selected"):
+                    selected = presale_shipping_df[presale_shipping_df["id"].isin(selected_ids)]
+                    updated_ids = set()
+                    try:
+                        for _, group in selected.groupby(["_source_package", "_source_vendor"], dropna=False):
+                            group_ids = group["id"].astype(int).tolist()
+                            new_package_id = make_package_id("预售", group)
+                            result = (
+                                supabase.table("orders")
+                                .update({"status": "官方已发货", "package_id": new_package_id})
+                                .in_("id", group_ids)
+                                .eq("status", "我方已下单")
+                                .is_("taken_at", "null")
+                                .execute()
+                            )
+                            changed = {int(row["id"]) for row in (result.data or [])}
+                            updated_ids.update(changed)
+                            if changed != set(group_ids):
+                                raise ValueError("有订单在勾选后发生变化，请刷新页面核对")
+                    except Exception as exc:
+                        clear_cached_data()
+                        st.error(f"已更新 {len(updated_ids)} 笔；其余未确认完成：{exc}")
+                        st.stop()
                     clear_cached_data()
-                        
-                    st.success(f"✅ 成功将勾选的预售书标记为【官方已发货】状态（共涉及 {len(all_ship_ids)} 个单子）！")
+                    st.success(f"✅ 已更新 {len(updated_ids)} 笔预售订单，按实际发货批次建立包裹。")
                     st.rerun()
         else:
             st.success("🎉 目前没有卡在等待官方发货阶段的预售书！")
