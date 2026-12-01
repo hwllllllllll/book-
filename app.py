@@ -1681,56 +1681,91 @@ if tab3:
         st.write("---")
       # ==================== 第二阶段：等待发货 ====================
         st.subheader("⏳ 第二阶段：等待官方发货汇总")
-        st.info("📦 按采购来源、原包裹与订单逐笔勾选。不同地方下单的同款书可以分别标记官方发货。")
+        st.info("📦 按每次确认采购时生成的下单批次显示；同批不同书合为一单，不同批次即使书名相同也分开。")
 
         presale_shipping_df = df[
             (df["stock_type"] == "预售") & (df["status"] == "我方已下单")
         ].copy()
 
         if not presale_shipping_df.empty:
-            presale_shipping_df["_source_package"] = presale_shipping_df["package_id"].fillna("").replace("", "未分包裹")
+            # 新下单批次共用 package_id；旧记录缺少包裹号时按订单单独显示，避免误合并。
+            presale_shipping_df["_source_package"] = presale_shipping_df.apply(
+                lambda row: str(row["package_id"]).strip()
+                if pd.notna(row["package_id"]) and str(row["package_id"]).strip()
+                else f"未分包裹-{row['id']}",
+                axis=1,
+            )
             presale_shipping_df["_source_vendor"] = presale_shipping_df["purchase_vendor"].fillna("").replace("", "未记录")
-            shipping_rows = presale_shipping_df[
-                ["id", "book_name", "buyer_name", "_source_vendor", "_source_package"]
-            ].copy().reset_index(drop=True)
-            shipping_rows.insert(0, "标记已发货", False)
-            shipping_rows = shipping_rows.rename(columns={
-                "id": "订单ID", "book_name": "📖 预售书名",
-                "buyer_name": "买家", "_source_vendor": "下單平台",
-                "_source_package": "原包裹"
-            })
-            edited_shipping = st.data_editor(
-                shipping_rows,
+            batch_rows = []
+            for (package_id, vendor), group in presale_shipping_df.groupby(
+                ["_source_package", "_source_vendor"], sort=False
+            ):
+                batch_rows.append({
+                    "下单批次": package_id,
+                    "下單平台": vendor,
+                    "待发本数": len(group),
+                    "📚 本批书籍": "；".join(
+                        f"{book} ×{count}" for book, count in group.groupby("book_name", sort=False).size().items()
+                    ),
+                    "订单ID": "、".join(group["id"].astype(str)),
+                    "原始订单ids": group["id"].astype(int).tolist(),
+                })
+            batch_summary = pd.DataFrame(batch_rows)
+            batch_display = batch_summary.drop(columns=["原始订单ids"]).copy()
+            batch_display.insert(0, "标记已发货", False)
+            editor_key = "shipping_batch_editor_" + hashlib.sha1(
+                "|".join(
+                    f"{row['下单批次']}:{row['下單平台']}:{row['订单ID']}"
+                    for _, row in batch_summary.iterrows()
+                ).encode("utf-8")
+            ).hexdigest()[:12]
+            edited_batches = st.data_editor(
+                batch_display,
                 column_config={
-                    "标记已发货": st.column_config.CheckboxColumn("勾选已发货", default=False),
-                    "订单ID": st.column_config.NumberColumn("订单ID", format="%d"),
+                    "标记已发货": st.column_config.CheckboxColumn("勾选整批已发货", default=False),
+                    "待发本数": st.column_config.NumberColumn("本数", format="%d 本"),
                 },
-                disabled=["订单ID", "📖 预售书名", "买家", "下單平台", "原包裹"],
+                disabled=["下单批次", "下單平台", "待发本数", "📚 本批书籍", "订单ID"],
                 hide_index=True,
                 use_container_width=True,
-                key="shipping_order_editor_" + hashlib.sha1(
-                    ",".join(shipping_rows["订单ID"].astype(str)).encode("utf-8")
-                ).hexdigest()[:12],
+                key=editor_key,
             )
-            selected_ids = edited_shipping.loc[edited_shipping["标记已发货"], "订单ID"].astype(int).tolist()
-
-            if selected_ids:
-                st.caption(f"已选 {len(selected_ids)} 笔。标记时会单独生成本次发货包裹，未发货的订单留在原包裹。")
-                if st.button("🚀 将所选订单标记为【官方已发货】", type="primary", key="btn_confirm_shipping_selected"):
+            selected_batches = edited_batches[edited_batches["标记已发货"]]
+            if not selected_batches.empty:
+                selected_ids = [
+                    order_id
+                    for idx in selected_batches.index
+                    for order_id in batch_summary.loc[idx, "原始订单ids"]
+                ]
+                st.caption(f"已选 {len(selected_batches)} 个下单批次，共 {len(selected_ids)} 本。")
+                if st.button("🚀 将所选批次标记为【官方已发货】", type="primary", key="btn_confirm_shipping_selected"):
                     selected = presale_shipping_df[presale_shipping_df["id"].isin(selected_ids)]
                     updated_ids = set()
                     try:
-                        for _, group in selected.groupby(["_source_package", "_source_vendor"], dropna=False):
+                        for (source_package, _), group in selected.groupby(
+                            ["_source_package", "_source_vendor"], sort=False
+                        ):
                             group_ids = group["id"].astype(int).tolist()
-                            new_package_id = make_package_id("预售", group)
-                            result = (
+                            # 旧包裹若已有别的状态/采购来源，拆出这批，防止待付运费整包被隐藏。
+                            original_ids = set(
+                                df.loc[df["package_id"].eq(source_package), "id"].astype(int)
+                            )
+                            changes = {"status": "官方已发货"}
+                            if original_ids != set(group_ids):
+                                changes["package_id"] = make_package_id("预售", group)
+                            query = (
                                 supabase.table("orders")
-                                .update({"status": "官方已发货", "package_id": new_package_id})
+                                .update(changes)
                                 .in_("id", group_ids)
                                 .eq("status", "我方已下单")
                                 .is_("taken_at", "null")
-                                .execute()
                             )
+                            original_package = group["package_id"].iloc[0]
+                            if pd.isna(original_package):
+                                query = query.is_("package_id", "null")
+                            else:
+                                query = query.eq("package_id", original_package)
+                            result = query.execute()
                             changed = {int(row["id"]) for row in (result.data or [])}
                             updated_ids.update(changed)
                             if changed != set(group_ids):
@@ -1740,7 +1775,7 @@ if tab3:
                         st.error(f"已更新 {len(updated_ids)} 笔；其余未确认完成：{exc}")
                         st.stop()
                     clear_cached_data()
-                    st.success(f"✅ 已更新 {len(updated_ids)} 笔预售订单，按实际发货批次建立包裹。")
+                    st.success(f"✅ 已更新 {len(updated_ids)} 笔预售订单。")
                     st.rerun()
         else:
             st.success("🎉 目前没有卡在等待官方发货阶段的预售书！")
