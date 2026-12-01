@@ -1818,6 +1818,12 @@ if tab5:
             st.caption("这些包裹已经进入可以付海外运费的阶段。付完后会自动移动到【🚚 在途】，以后签收不用再找这个包裹。")
 
             waiting_ids = package_index.loc[package_index["payable"], "package_id"].tolist()
+            recent_merged = st.session_state.get("recent_merged_shipping_package")
+            if recent_merged in waiting_ids:
+                waiting_ids.remove(recent_merged)
+                waiting_ids.insert(0, recent_merged)
+            elif recent_merged:
+                st.session_state.pop("recent_merged_shipping_package", None)
 
             with st.expander("📦 合拼包裹（先合拼，再付一次总运费）", expanded=False):
                 st.caption("仅可合拼尚未付海外运费、全部订单已到待付阶段的包裹。不同买家的书可以同一票运来；买家收件人和补邮记录仍按各自订单处理。")
@@ -1844,6 +1850,7 @@ if tab5:
                             }).execute()
                             if int(result.data) != len(merging):
                                 raise ValueError("合拼数量不符，请刷新核对")
+                            st.session_state["recent_merged_shipping_package"] = new_package_id
                             clear_cached_data()
                             st.success(f"已合拼为 {new_package_id}，请在下方填实际总运费。")
                             st.rerun()
