@@ -1049,7 +1049,7 @@ if tab_inventory:
             name.casefold()
         ))
         in_stock = sum(bool(sum(lookup.get(name, {}).values())) for name in names)
-        st.caption(f"有库存 {in_stock} 款 · 书单 {len(names)} 款。＋登记实物增加，－修正实物减少；每次点按留流水。")
+        st.caption(f"有库存 {in_stock} 款 · 书单 {len(names)} 款。仓库＋登记到货；发货地＋从仓库移入，－退回仓库。")
         query = st.text_input("找书", placeholder="搜书名、册数或版本", key="inv_list_search")
         visible = [name for name in names if query.strip().casefold() in name.casefold()]
         page_size = 20
@@ -1067,19 +1067,26 @@ if tab_inventory:
             for location, column in [("仓库", warehouse_col), ("发货地", shipping_col)]:
                 qty = lookup.get(book, {}).get(location, 0)
                 minus, count, plus = column.columns([1, 1, 1], vertical_alignment="center")
+                warehouse_qty = lookup.get(book, {}).get("仓库", 0)
                 if minus.button("－", key=f"inv_minus_{location}_{digest}", disabled=qty == 0,
-                                help=f"{book}／{location} 减少 1 本"):
-                    inventory_save("adjust_down", book, location, None, 1, "库存清单手动减一本")
+                                help="退回仓库 1 本" if location == "发货地" else "仓库盘点减少 1 本"):
+                    if location == "发货地":
+                        inventory_save("transfer", book, "发货地", "仓库", 1, "清单：退回仓库")
+                    else:
+                        inventory_save("adjust_down", book, "仓库", None, 1, "清单：仓库盘点减少")
                 count.markdown(f"**{qty}**")
                 if plus.button("＋", key=f"inv_plus_{location}_{digest}",
-                               help=f"{book}／{location} 增加 1 本"):
-                    inventory_save("adjust_up", book, None, location, 1, "库存清单手动加一本")
+                               disabled=location == "发货地" and warehouse_qty == 0,
+                               help="从仓库移来 1 本" if location == "发货地" else "仓库到货增加 1 本"):
+                    if location == "发货地":
+                        inventory_save("transfer", book, "仓库", "发货地", 1, "清单：移到发货地")
+                    else:
+                        inventory_save("receive", book, None, "仓库", 1, "清单：仓库到货")
         if not visible:
             st.info("没有找到书款。可在下方新增囤货书款。")
-        with st.expander("➕ 新增书款"):
+        with st.expander("➕ 新增书款／登记到仓库"):
             with st.form("inventory_new_book"):
                 new_book = st.text_input("完整书名（含册数和版本）", placeholder="例如：为了达芙妮 2（普装）")
-                new_location = st.selectbox("实物所在地点", ["仓库", "发货地"])
                 new_quantity = st.number_input("本数", min_value=1, max_value=10000, value=1, step=1)
                 new_note = st.text_input("到货备注", key="inv_new_note")
                 create_book = st.form_submit_button("登记")
@@ -1090,7 +1097,7 @@ if tab_inventory:
                 elif book in existing:
                     st.error("书单已有这款，请在上方搜索并点＋。")
                 else:
-                    inventory_save("receive", book, None, new_location, int(new_quantity), new_note)
+                    inventory_save("receive", book, None, "仓库", int(new_quantity), new_note)
         with st.expander("🚚 两地移库"):
             if not stock.empty:
                 with st.form("inventory_transfer"):
