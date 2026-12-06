@@ -387,6 +387,8 @@ def load_data():
         result.attrs["order_features_ready"] = feature_ready
         result.attrs["dispatch_ready"] = dispatch_ready and feature_ready
         result['_dispatch_snapshot'] = pd.Series([dict(row) for row in rows], index=result.index, dtype=object)
+        # Preserve NULL versus zero before monetary display normalization.
+        result["shipping_fee_recorded"] = result["shipping_fee"].notna() if "shipping_fee" in result else pd.Series(False, index=result.index)
         for field in DISPATCH_FIELDS:
             if field not in result:
                 result[field] = pd.Series(index=result.index, dtype=object)
@@ -1084,18 +1086,29 @@ if tab_inventory:
         existing = set(df["book_name"].dropna().astype(str)) if not df.empty else set()
         existing |= set(lookup)
         existing = {name.strip() for name in existing if name.strip() and name.strip() != "书名"}
-        names = sorted(existing, key=lambda name: (
-            -(lookup.get(name, {}).get("仓库", 0) + lookup.get(name, {}).get("发货地", 0)),
-            name.casefold()
-        ))
+        paid_orders = df[
+            df["shipping_fee_recorded"]
+            & df["package_id"].fillna("").astype(str).str.strip().ne("")
+            & df["status"].isin(["在途", "已到货"])
+        ] if not df.empty else df
+        paid_counts = paid_orders.groupby(["book_name", "status"]).size().to_dict() if not paid_orders.empty else {}
+        def paid_count(book, status):
+            return int(paid_counts.get((book, status), 0))
+        def inventory_sort_key(name):
+            qty = lookup.get(name, {}).get("仓库", 0) + lookup.get(name, {}).get("发货地", 0)
+            priority = 0 if paid_count(name, "在途") else 1 if paid_count(name, "已到货") else 2 if qty else 3
+            return (priority, -qty, name.casefold())
+        names = sorted(existing, key=inventory_sort_key)
         in_stock = sum(bool(sum(lookup.get(name, {}).values())) for name in names)
-        st.caption(f"有库存 {in_stock} 款 · 书单 {len(names)} 款。仓库＋登记到货；发货地＋从仓库移入，－退回仓库。")
+        paid_transit = sum(bool(paid_count(name, "在途")) for name in names)
+        paid_arrived = sum(bool(paid_count(name, "已到货")) for name in names)
+        st.caption(f"已付运费在途 {paid_transit} 款 · 已到货 {paid_arrived} 款 · 有库存 {in_stock} 款。仓库＋登记到货；发货地＋从仓库移入。")
         query = st.text_input("找书", placeholder="搜书名、册数或版本", key="inv_list_search")
         visible = [name for name in names if query.strip().casefold() in name.casefold()]
         page_size = 20
         page_count = max(1, (len(visible) + page_size - 1) // page_size)
         page = st.selectbox("页数", range(1, page_count + 1), key="inv_list_page") if page_count > 1 else 1
-        st.caption(f"显示 {len(visible)} 款中的第 {page} 页；有库存的书排在前面。")
+        st.caption(f"显示 {len(visible)} 款中的第 {page} 页；已付运费在途、已到货优先，同组有库存的靠前。")
         header_name, header_warehouse, header_shipping = st.columns([4, 2, 2])
         header_name.markdown("**书名／版本**")
         header_warehouse.markdown("**仓库**")
@@ -1103,7 +1116,14 @@ if tab_inventory:
         for book in visible[(page-1)*page_size:page*page_size]:
             digest = hashlib.sha256(book.encode()).hexdigest()[:16]
             name_col, warehouse_col, shipping_col = st.columns([4, 2, 2], vertical_alignment="center")
+            tags = []
+            if paid_count(book, "在途"):
+                tags.append(f"🚚 已付运费在途 {paid_count(book, '在途')} 本")
+            if paid_count(book, "已到货"):
+                tags.append(f"📦 已到货 {paid_count(book, '已到货')} 本")
             name_col.write(book)
+            if tags:
+                name_col.caption(" · ".join(tags))
             for location, column in [("仓库", warehouse_col), ("发货地", shipping_col)]:
                 qty = lookup.get(book, {}).get(location, 0)
                 minus, count, plus = column.columns([1, 1, 1], vertical_alignment="center")
