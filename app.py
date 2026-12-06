@@ -1103,6 +1103,9 @@ if tab_inventory:
         paid_transit = sum(bool(paid_count(name, "在途")) for name in names)
         paid_arrived = sum(bool(paid_count(name, "已到货")) for name in names)
         st.caption(f"已付运费在途 {paid_transit} 款 · 已到货 {paid_arrived} 款 · 有库存 {in_stock} 款。仓库＋登记到货；发货地＋从仓库移入。")
+        amount_choice = st.selectbox("每次增减／移库本数", [*range(1, 101), "自定义"], key="inv_operation_amount")
+        amount = int(st.number_input("自定义本数", min_value=1, max_value=10000, value=101, step=1,
+                                     key="inv_custom_amount")) if amount_choice == "自定义" else int(amount_choice)
         query = st.text_input("找书", placeholder="搜书名、册数或版本", key="inv_list_search")
         visible = [name for name in names if query.strip().casefold() in name.casefold()]
         page_size = 20
@@ -1128,20 +1131,20 @@ if tab_inventory:
                 qty = lookup.get(book, {}).get(location, 0)
                 minus, count, plus = column.columns([1, 1, 1], vertical_alignment="center")
                 warehouse_qty = lookup.get(book, {}).get("仓库", 0)
-                if minus.button("－", key=f"inv_minus_{location}_{digest}", disabled=qty == 0,
-                                help="退回仓库 1 本" if location == "发货地" else "仓库盘点减少 1 本"):
+                if minus.button("－", key=f"inv_minus_{location}_{digest}", disabled=qty < amount,
+                                help=f"退回仓库 {amount} 本" if location == "发货地" else f"仓库盘点减少 {amount} 本"):
                     if location == "发货地":
-                        inventory_save("transfer", book, "发货地", "仓库", 1, "清单：退回仓库")
+                        inventory_save("transfer", book, "发货地", "仓库", amount, "清单：退回仓库")
                     else:
-                        inventory_save("adjust_down", book, "仓库", None, 1, "清单：仓库盘点减少")
+                        inventory_save("adjust_down", book, "仓库", None, amount, "清单：仓库盘点减少")
                 count.markdown(f"**{qty}**")
                 if plus.button("＋", key=f"inv_plus_{location}_{digest}",
-                               disabled=location == "发货地" and warehouse_qty == 0,
-                               help="从仓库移来 1 本" if location == "发货地" else "仓库到货增加 1 本"):
+                               disabled=location == "发货地" and warehouse_qty < amount,
+                               help=f"从仓库移来 {amount} 本" if location == "发货地" else f"仓库到货增加 {amount} 本"):
                     if location == "发货地":
-                        inventory_save("transfer", book, "仓库", "发货地", 1, "清单：移到发货地")
+                        inventory_save("transfer", book, "仓库", "发货地", amount, "清单：移到发货地")
                     else:
-                        inventory_save("receive", book, None, "仓库", 1, "清单：仓库到货")
+                        inventory_save("receive", book, None, "仓库", amount, "清单：仓库到货")
         if not visible:
             st.info("没有找到书款。可在下方新增囤货书款。")
         with st.expander("➕ 新增书款／登记到仓库"):
