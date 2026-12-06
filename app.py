@@ -508,6 +508,19 @@ def dispatch_label(row):
     return f"#{int(row['id'])} · {row['buyer_name']} · {row['book_name']} · {row['status']} · 收件人：{row.get('recipient_name') or '未填'}"
 
 
+def inventory_prepare_call(order_id, book):
+    try:
+        buyer_alias_client().rpc("inventory_prepare_order", {
+            "p_order_id": order_id, "p_expected_book": book
+        }).execute()
+        clear_cached_data()
+        st.session_state["dispatch_success"] = f"订单 #{order_id} 已用发货地现货安排，可在下方继续核对收件人、补邮和打包。"
+        st.rerun()
+    except Exception as exc:
+        clear_cached_data()
+        st.error(f"安排失败：{exc}。请刷新库存及订单后核对。")
+
+
 def dispatch_call(name, params):
     # A retry of the same reviewed operation must not execute the swap twice.
     token = hashlib.sha256(json.dumps([name, params], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -647,6 +660,30 @@ def render_dispatch_panel(orders):
         search = st.text_input('搜索名字、收件人或订单号', placeholder='例如：272', key='dispatch_search')
         edition = st.radio('书籍版本', ['全部', '特装', '普装', '官网特'], key='clip_edition')
     live = orders[orders['taken_at'].isna() & ~orders['status'].isin(FINISHED_STATUSES) & ~orders['buyer_name'].isin(['', '暂无', '暫無'])]
+    with st.expander("📚 新订单匹配发货地库存", expanded=False):
+        st.caption("按完整书名和版本匹配。点「用库存安排」后进入已到货待发；实际库存会在点发货时扣减。")
+        pending = live[live["status"].eq("买家已下单")]
+        reserved = orders[
+            orders["status"].eq("已到货") & orders["taken_at"].isna()
+        ].groupby("book_name").size().to_dict()
+        matches = pending[pending["book_name"].isin(stock_lookup)].sort_values(["order_time", "id"], kind="stable")
+        matches = matches[
+            matches["book_name"].map(lambda name: sum(stock_lookup.get(name, {}).values()) > 0)
+        ]
+        if matches.empty:
+            st.info("暂时没有与现存库存相符的新订单。")
+        else:
+            st.caption(f"找到 {len(matches)} 笔，先显示前 40 笔；发货地不足时先去库存页移库。")
+            for _, order in matches.head(40).iterrows():
+                book = order["book_name"]
+                shipping = stock_lookup[book].get("发货地", 0)
+                warehouse = stock_lookup[book].get("仓库", 0)
+                free = max(0, shipping - reserved.get(book, 0))
+                details, action = st.columns([5, 1], vertical_alignment="center")
+                details.write(f"#{int(order['id'])} · {order['buyer_name']} · {book}｜发货地可安排 {free} 本，仓库 {warehouse} 本")
+                if action.button("用库存安排", key=f"inventory_prepare_{int(order['id'])}",
+                                 disabled=free < 1, use_container_width=True):
+                    inventory_prepare_call(int(order["id"]), book)
     # Both shipping views list only physically received, unshipped items.
     rows = live[live['status'].eq('已到货')]
     st.caption('这里只列出你已签收、尚未发货的商品。')
