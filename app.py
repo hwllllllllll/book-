@@ -418,8 +418,45 @@ def load_data():
 
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def load_inventory():
+    try:
+        response = buyer_alias_client().table("inventory_stock").select("book_name,location,quantity").order("book_name").execute()
+        return pd.DataFrame(response.data or [], columns=["book_name","location","quantity"]), True
+    except Exception:
+        return pd.DataFrame(columns=["book_name","location","quantity"]), False
+
+
+def inventory_by_book(stock):
+    if stock.empty:
+        return {}
+    return {
+        name: {
+            loc: int(qty) for loc, qty in group[["location","quantity"]].itertuples(index=False, name=None)
+        }
+        for name, group in stock.groupby("book_name", sort=False)
+    }
+
+
+def stock_hint(book_names, orders):
+    stock, ready = load_inventory()
+    if not ready:
+        return ""
+    lookup = inventory_by_book(stock)
+    hints = []
+    for book in dict.fromkeys(book_names):
+        counts = lookup.get(book)
+        if counts and sum(counts.values()) > 0:
+            outstanding = int(orders["book_name"].eq(book).mul(
+                orders["status"].eq("已到货") & orders["taken_at"].isna()
+            ).sum()) if not orders.empty else 0
+            hints.append(f"{book}：发货地 {counts.get('发货地',0)} 本，仓库 {counts.get('仓库',0)} 本；另有 {outstanding} 本已到货待发")
+    return "；".join(hints)
+
+
 def clear_cached_data():
     load_data.clear()
+    load_inventory.clear()
 
 
 def batch_update_orders(order_ids, values):
@@ -583,6 +620,8 @@ def render_dispatch_panel(orders):
     div[data-testid="stHorizontalBlock"] button{border-radius:24px}
     </style>''', unsafe_allow_html=True)
     st.markdown('<div class="clip-heading">发货面板</div><div class="clip-subtitle">按买家归拢订单，通知、补邮、发货直接处理。</div>', unsafe_allow_html=True)
+    stock, inventory_ready = load_inventory()
+    stock_lookup = inventory_by_book(stock) if inventory_ready else {}
     if st.button('刷新', key='refresh_shipping'):
         clear_cached_data()
         st.rerun()
@@ -656,7 +695,13 @@ def render_dispatch_panel(orders):
             arrived = bool(group['status'].eq('已到货').all())
             recipient_ready = bool(group['recipient_name'].fillna('').str.strip().ne('').all())
             packed = bool(group['packed_at'].notna().all())
-            ready = arrived and unpaid.empty and recipient_ready and packed
+            needs = group.groupby("book_name").size().to_dict()
+            shortage = [
+                f"{book} 需 {qty}、发货地仅 {stock_lookup[book].get('发货地',0)}"
+                for book, qty in needs.items()
+                if book in stock_lookup and stock_lookup[book].get("发货地",0) < qty
+            ]
+            ready = arrived and unpaid.empty and recipient_ready and packed and not shortage
             badge = '已补邮' if unpaid.empty else ('待补邮' if len(unpaid) == len(group) else '部分已补邮')
             with column:
                 summary, actions = st.columns([4, 1])
@@ -675,6 +720,8 @@ def render_dispatch_panel(orders):
                     if not unpaid.empty:
                         if st.button('标记补邮', key='quick_pay_'+key, use_container_width=True):
                             dispatch_call('dispatch_update', {'p_expected':unpaid['_dispatch_snapshot'].tolist(), 'p_action':'pay', 'p_value':'', 'p_reason':'名字板：标记补邮'})
+                    if shortage:
+                        st.warning("先移库／补录库存：" + "；".join(shortage))
                     if arrived:
                         if st.button('发货', key='quick_ship_'+key, type='primary', disabled=not ready, use_container_width=True):
                             dispatch_call('dispatch_update', {'p_expected':group['_dispatch_snapshot'].tolist(), 'p_action':'take', 'p_value':'', 'p_reason':'名字板：直接登记发货'})
@@ -752,6 +799,11 @@ def render_dispatch_details(group, buyer, buyer_orders=None):
             st.caption('仅修改所选且已采购的订单，截止日自动加 15 天。旧包裹编号不能可靠还原采购年份，不会据此猜日期。')
         if action == 'pack':
             value = st.text_input('打包标记／袋号（可留空）', key='clip_packing_'+key)
+    if action == 'take' and not selected.empty:
+        hint = stock_hint(selected['book_name'].tolist(), group)
+        if hint:
+            st.caption("库存核对：" + hint)
+        st.caption("已建库存的书会在发货时从发货地自动扣减；未建库存的旧书会记录为未计库存发货。")
     if st.button('保存：'+action_label, disabled=selected.empty or (action in ('recipient','purchase_date') and not value.strip()), key='clip_save_'+key):
         dispatch_call('dispatch_update', {'p_expected':selected['_dispatch_snapshot'].tolist(), 'p_action':action, 'p_value':value.strip(), 'p_reason':action_label})
 
@@ -830,7 +882,7 @@ NAV_GROUPS = {
     "🏠 首頁": ["🏠 工作台"],
     "✍️ 收單": ["📥 批量录入", "📝 常规录入"],
     "🛒 採購": ["🔮 预售", "📋 现货"],
-    "📦 物流發貨": ["📦 包裹合拼与运费", "🚚 发货看板"],
+    "📦 物流發貨": ["📦 包裹合拼与运费", "🚚 发货看板", "📚 库存"],
     "⚙️ 更多": ["🔎 订单管理", "📚 书籍资料库", "📊 月度营收统计"],
 }
 NAV_LABELS = {
@@ -841,6 +893,7 @@ NAV_LABELS = {
     "📋 现货": "現貨採購",
     "📦 包裹合拼与运费": "付運費／在途／簽收",
     "🚚 发货看板": "登記發貨",
+    "📚 库存": "庫存／移庫",
     "🔎 订单管理": "找單與修改",
     "📚 书籍资料库": "書籍資料庫",
     "📊 月度营收统计": "財務報表",
@@ -893,6 +946,7 @@ tab2 = selected_tab == "📋 现货"
 tab3 = selected_tab == "🔮 预售"
 tab5 = selected_tab == "📦 包裹合拼与运费"
 tab4 = selected_tab == "🚚 发货看板"
+tab_inventory = selected_tab == "📚 库存"
 tab_orders = selected_tab == "🔎 订单管理"
 tab_catalog = selected_tab == "📚 书籍资料库"
 tab6 = selected_tab == "📊 月度营收统计"
@@ -956,6 +1010,108 @@ def merge_catalog_entries(orders_df, catalog_df):
                 records.append({"书名": key[0], "版本": key[1], "来源": "历史订单"})
     return pd.DataFrame(records)
 
+def inventory_save(action, book, from_location, to_location, quantity, note):
+    # Keep one request ID on retry; the RPC is atomic and idempotent.
+    key = "inventory_request_" + hashlib.sha256(
+        json.dumps([action, book, from_location, to_location, quantity, note], ensure_ascii=False).encode()
+    ).hexdigest()
+    if key not in st.session_state:
+        st.session_state[key] = str(uuid.uuid4())
+    try:
+        buyer_alias_client().rpc("inventory_change", {
+            "p_request": st.session_state[key], "p_action": action,
+            "p_book_name": book, "p_from_location": from_location,
+            "p_to_location": to_location, "p_quantity": quantity, "p_note": note
+        }).execute()
+        del st.session_state[key]
+        clear_cached_data()
+        st.session_state["inventory_success"] = True
+        st.rerun()
+    except Exception as exc:
+        clear_cached_data()
+        st.error(f"库存未保存：{exc}")
+
+
+if tab_inventory:
+    st.subheader("📚 库存｜仓库与发货地")
+    st.caption("每本按完整书名和版本分别计数。旧订单不会自动生成库存；首次使用请按实物盘点后登记。")
+    stock, inventory_ready = load_inventory()
+    if not inventory_ready:
+        st.error("库存表尚未启用或连接失败，请先检查数据库升级和服务密钥。")
+    else:
+        if st.session_state.pop("inventory_success", False):
+            st.success("库存已保存。")
+        if st.button("刷新库存", key="inventory_refresh"):
+            clear_cached_data()
+            st.rerun()
+        if stock.empty:
+            st.info("还没有库存记录。先把实际到货或囤货登记进来。")
+        else:
+            display_stock = stock.pivot(index="book_name", columns="location", values="quantity").fillna(0).astype(int)
+            for location in ["仓库", "发货地"]:
+                if location not in display_stock.columns:
+                    display_stock[location] = 0
+            display_stock = display_stock[["仓库", "发货地"]]
+            display_stock["合计"] = display_stock.sum(axis=1)
+            st.dataframe(display_stock.reset_index().rename(columns={"book_name": "书名／版本"}), hide_index=True, use_container_width=True)
+        known_books = sorted(set(df["book_name"].dropna().astype(str)) | set(stock["book_name"].dropna().astype(str)))
+        receive_tab, transfer_tab, adjust_tab, history_tab = st.tabs(["到货／囤货", "两地移库", "盘点修正", "流水"])
+        with receive_tab:
+            st.caption("书名须包含册数和版本，与订单书名一致。例如：为了达芙妮 2（普装）。")
+            with st.form("inventory_receive"):
+                chosen = st.selectbox("已有书款", ["-- 新书款 --"] + known_books, key="inv_receive_book")
+                new_book = st.text_input("新书款完整名称（含版本）", disabled=chosen != "-- 新书款 --")
+                location = st.selectbox("实物到达地点", ["仓库", "发货地"])
+                quantity = st.number_input("到货本数", min_value=1, max_value=10000, value=1, step=1)
+                note = st.text_input("备注／采购批次", key="inv_receive_note")
+                submit = st.form_submit_button("登记到货", use_container_width=True)
+            if submit:
+                book = (new_book if chosen == "-- 新书款 --" else chosen).strip()
+                if not book:
+                    st.error("请填写完整书名和版本。")
+                else:
+                    inventory_save("receive", book, None, location, int(quantity), note)
+        with transfer_tab:
+            with st.form("inventory_transfer"):
+                move_book = st.selectbox("选择书款", sorted(set(stock["book_name"])) if not stock.empty else [], key="inv_move_book")
+                source = st.selectbox("从", ["仓库", "发货地"])
+                destination = "发货地" if source == "仓库" else "仓库"
+                st.write(f"移到：{destination}")
+                move_qty = st.number_input("移库本数", min_value=1, max_value=10000, value=1, step=1, key="inv_move_qty")
+                move_note = st.text_input("移库备注", key="inv_move_note")
+                moved = st.form_submit_button("确认移库", disabled=stock.empty, use_container_width=True)
+            if moved:
+                inventory_save("transfer", move_book, source, destination, int(move_qty), move_note)
+        with adjust_tab:
+            st.caption("盘点与实际不符时在此修正，原因会留在流水。")
+            with st.form("inventory_adjust"):
+                adjust_book = st.selectbox("书款", sorted(set(stock["book_name"])) if not stock.empty else [], key="inv_adjust_book")
+                adjust_place = st.selectbox("地点", ["仓库", "发货地"], key="inv_adjust_place")
+                direction = st.radio("方向", ["增加", "减少"], horizontal=True)
+                adjust_qty = st.number_input("修正本数", min_value=1, max_value=10000, value=1, step=1, key="inv_adjust_qty")
+                reason = st.text_input("盘点原因（必填）")
+                adjusted = st.form_submit_button("保存盘点修正", disabled=stock.empty, use_container_width=True)
+            if adjusted:
+                if not reason.strip():
+                    st.error("请填写盘点原因。")
+                else:
+                    action = "adjust_up" if direction == "增加" else "adjust_down"
+                    inventory_save(action, adjust_book,
+                                   adjust_place if action == "adjust_down" else None,
+                                   adjust_place if action == "adjust_up" else None,
+                                   int(adjust_qty), reason)
+        with history_tab:
+            try:
+                events = buyer_alias_client().table("inventory_events").select(
+                    "created_at,action,book_name,from_location,to_location,quantity,order_id,note"
+                ).order("created_at", desc=True).limit(200).execute().data or []
+                labels = {"receive":"到货","transfer":"移库","adjust_up":"盘盈","adjust_down":"盘亏","dispatch":"发货扣减","untracked_dispatch":"未建库存发货"}
+                for event in events:
+                    event["action"] = labels.get(event["action"], event["action"])
+                st.dataframe(pd.DataFrame(events), hide_index=True, use_container_width=True)
+            except Exception as exc:
+                st.error(f"读取流水失败：{exc}")
+
 if tab0:
     st.subheader("🏠 訂單工作台｜收單 → 採購 → 付運費 → 登記發貨")
     if df.empty:
@@ -973,6 +1129,22 @@ if tab0:
         b.metric("📮 待官方发货", count_where("我方已下单"))
         c.metric("🚚 在途", count_where("在途"))
         d.metric("📦 可安排发货", count_where(["已到货"]))
+        stock, inventory_ready = load_inventory()
+        if inventory_ready and not stock.empty:
+            lookup = inventory_by_book(stock)
+            pending = df[df["status"].eq("买家已下单")]
+            available = []
+            for book, rows_pending in pending.groupby("book_name"):
+                counts = lookup.get(book, {})
+                if counts.get("仓库", 0) + counts.get("发货地", 0) > 0:
+                    available.append({
+                        "书名／版本": book, "新订单": len(rows_pending),
+                        "仓库": counts.get("仓库", 0), "发货地": counts.get("发货地", 0)
+                    })
+            if available:
+                st.info(f"📚 {len(available)} 款待采购订单已有现存实物，请核对库存再采购。")
+                with st.expander("查看匹配的现存库存"):
+                    st.dataframe(pd.DataFrame(available), hide_index=True, use_container_width=True)
         # 缺采购日期的旧预售订单不使用旧的买家下单日截止值。
         deadline_df = df[
             ~df["status"].isin(FINISHED_STATUSES)
@@ -1052,6 +1224,9 @@ if tab_batch:
             same_preview = pd.DataFrame(prepared)
             st.success(f"可保存：{same_preview['buyer_name'].nunique()} 位買家，共 {len(prepared)} 本，收款 ¥{same_preview['price_sell'].sum():.2f}")
             st.dataframe(same_preview.groupby(["buyer_name", "book_name", "order_time"],as_index=False).agg(本數=("price_sell","size"),應收=("price_sell","sum")).sort_values(["order_time", "buyer_name"]).rename(columns={"buyer_name":"買家", "book_name":"書款", "order_time":"下單時間"}), hide_index=True, use_container_width=True)
+            available_hint = stock_hint(same_preview["book_name"].tolist(), df)
+            if available_hint:
+                st.success("📦 有库存可核对：" + available_hint)
             token = st.session_state.get("same_book_fingerprint")
             prepared = edit_import_stock_types(prepared, "same_stock_editor_" + token)
             duplicate = st.session_state.get("same_book_last_saved") == token
@@ -1154,6 +1329,9 @@ if tab_batch:
             else:
                 preview=pd.DataFrame(output)
                 st.success(f"校验成功：{len(groups)} 个订单批次、{len(output)} 本书、收款 ¥{preview['price_sell'].sum():.2f}")
+                available_hint = stock_hint(preview["book_name"].tolist(), df)
+                if available_hint:
+                    st.success("📦 有库存可核对：" + available_hint)
                 fingerprint = hashlib.sha256(raw.encode("utf-8")).hexdigest()
                 output = edit_import_stock_types(output, "batch_stock_editor_" + fingerprint)
                 st.caption("表格包含全部待保存订单；现货截止日按买家下单日加15天，预售待实际采购后起算。")
@@ -1381,6 +1559,9 @@ if tab1:
 
         if book_entries and not parse_error:
             st.info(f"📖 即将保存 **{len(book_entries)} 本**，总收款 **¥{p_sell_total:.2f}**；每本自动平均分摊。")
+            available_hint = stock_hint([f"{item['name']}（{item['edition']}）" for item in book_entries], df)
+            if available_hint:
+                st.success("📦 有库存可核对：" + available_hint)
         submitted = st.form_submit_button("💾 保存本次订单", type="primary", use_container_width=True)
 
     if submitted:
