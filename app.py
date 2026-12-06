@@ -1082,6 +1082,32 @@ if tab_inventory:
     else:
         if st.session_state.pop("inventory_success", False):
             st.success("库存已更新。")
+        st.markdown("#### 📊 当前实物库存")
+        if stock.empty:
+            summary = pd.DataFrame(columns=["书名／版本", "仓库", "发货地", "合计"])
+        else:
+            summary = stock.pivot_table(index="book_name", columns="location", values="quantity",
+                                        aggfunc="sum", fill_value=0)
+            for location in ("仓库", "发货地"):
+                if location not in summary.columns:
+                    summary[location] = 0
+            summary = summary[["仓库", "发货地"]].astype(int)
+            summary["合计"] = summary["仓库"] + summary["发货地"]
+            summary = summary[summary["合计"] > 0].reset_index().rename(columns={"book_name": "书名／版本"})
+            summary = summary.sort_values(["合计", "发货地", "书名／版本"],
+                                          ascending=[False, False, True], kind="stable")
+        warehouse_total = int(summary["仓库"].sum())
+        shipping_total = int(summary["发货地"].sum())
+        total_col, warehouse_col, shipping_col = st.columns(3)
+        total_col.metric("合计", f"{warehouse_total + shipping_total} 本")
+        warehouse_col.metric("仓库", f"{warehouse_total} 本")
+        shipping_col.metric("发货地", f"{shipping_total} 本")
+        if summary.empty:
+            st.info("目前没有已登记的实物库存。")
+        else:
+            st.dataframe(summary, hide_index=True, use_container_width=True, height=340)
+            st.caption(f"共 {len(summary)} 款有库存；按合计本数排序。这里是实物数，已到货但未发的订单仍在其中。")
+        st.divider()
         lookup = inventory_by_book(stock)
         existing = set(df["book_name"].dropna().astype(str)) if not df.empty else set()
         existing |= set(lookup)
