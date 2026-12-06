@@ -1034,83 +1034,89 @@ def inventory_save(action, book, from_location, to_location, quantity, note):
 
 if tab_inventory:
     st.subheader("📚 库存｜仓库与发货地")
-    st.caption("每本按完整书名和版本分别计数。旧订单不会自动生成库存；首次使用请按实物盘点后登记。")
     stock, inventory_ready = load_inventory()
     if not inventory_ready:
-        st.error("库存表尚未启用或连接失败，请先检查数据库升级和服务密钥。")
+        st.error("库存暂时无法读取，请检查数据库连接。")
     else:
         if st.session_state.pop("inventory_success", False):
-            st.success("库存已保存。")
-        if st.button("刷新库存", key="inventory_refresh"):
-            clear_cached_data()
-            st.rerun()
-        if stock.empty:
-            st.info("还没有库存记录。先把实际到货或囤货登记进来。")
-        else:
-            display_stock = stock.pivot(index="book_name", columns="location", values="quantity").fillna(0).astype(int)
-            for location in ["仓库", "发货地"]:
-                if location not in display_stock.columns:
-                    display_stock[location] = 0
-            display_stock = display_stock[["仓库", "发货地"]]
-            display_stock["合计"] = display_stock.sum(axis=1)
-            st.dataframe(display_stock.reset_index().rename(columns={"book_name": "书名／版本"}), hide_index=True, use_container_width=True)
-        known_books = sorted(set(df["book_name"].dropna().astype(str)) | set(stock["book_name"].dropna().astype(str)))
-        receive_tab, transfer_tab, adjust_tab, history_tab = st.tabs(["到货／囤货", "两地移库", "盘点修正", "流水"])
-        with receive_tab:
-            st.caption("书名须包含册数和版本，与订单书名一致。例如：为了达芙妮 2（普装）。")
-            with st.form("inventory_receive"):
-                chosen = st.selectbox("已有书款", ["-- 新书款 --"] + known_books, key="inv_receive_book")
-                new_book = st.text_input("新书款完整名称（含版本）", disabled=chosen != "-- 新书款 --")
-                location = st.selectbox("实物到达地点", ["仓库", "发货地"])
-                quantity = st.number_input("到货本数", min_value=1, max_value=10000, value=1, step=1)
-                note = st.text_input("备注／采购批次", key="inv_receive_note")
-                submit = st.form_submit_button("登记到货", use_container_width=True)
-            if submit:
-                book = (new_book if chosen == "-- 新书款 --" else chosen).strip()
+            st.success("库存已更新。")
+        lookup = inventory_by_book(stock)
+        existing = set(df["book_name"].dropna().astype(str)) if not df.empty else set()
+        existing |= set(lookup)
+        existing = {name.strip() for name in existing if name.strip() and name.strip() != "书名"}
+        names = sorted(existing, key=lambda name: (
+            -(lookup.get(name, {}).get("仓库", 0) + lookup.get(name, {}).get("发货地", 0)),
+            name.casefold()
+        ))
+        in_stock = sum(bool(sum(lookup.get(name, {}).values())) for name in names)
+        st.caption(f"有库存 {in_stock} 款 · 书单 {len(names)} 款。＋登记实物增加，－修正实物减少；每次点按留流水。")
+        query = st.text_input("找书", placeholder="搜书名、册数或版本", key="inv_list_search")
+        visible = [name for name in names if query.strip().casefold() in name.casefold()]
+        page_size = 20
+        page_count = max(1, (len(visible) + page_size - 1) // page_size)
+        page = st.selectbox("页数", range(1, page_count + 1), key="inv_list_page") if page_count > 1 else 1
+        st.caption(f"显示 {len(visible)} 款中的第 {page} 页；有库存的书排在前面。")
+        header_name, header_warehouse, header_shipping = st.columns([4, 2, 2])
+        header_name.markdown("**书名／版本**")
+        header_warehouse.markdown("**仓库**")
+        header_shipping.markdown("**发货地**")
+        for book in visible[(page-1)*page_size:page*page_size]:
+            digest = hashlib.sha256(book.encode()).hexdigest()[:16]
+            name_col, warehouse_col, shipping_col = st.columns([4, 2, 2], vertical_alignment="center")
+            name_col.write(book)
+            for location, column in [("仓库", warehouse_col), ("发货地", shipping_col)]:
+                qty = lookup.get(book, {}).get(location, 0)
+                minus, count, plus = column.columns([1, 1, 1], vertical_alignment="center")
+                if minus.button("－", key=f"inv_minus_{location}_{digest}", disabled=qty == 0,
+                                help=f"{book}／{location} 减少 1 本"):
+                    inventory_save("adjust_down", book, location, None, 1, "库存清单手动减一本")
+                count.markdown(f"**{qty}**")
+                if plus.button("＋", key=f"inv_plus_{location}_{digest}",
+                               help=f"{book}／{location} 增加 1 本"):
+                    inventory_save("adjust_up", book, None, location, 1, "库存清单手动加一本")
+        if not visible:
+            st.info("没有找到书款。可在下方新增囤货书款。")
+        with st.expander("➕ 新增书款"):
+            with st.form("inventory_new_book"):
+                new_book = st.text_input("完整书名（含册数和版本）", placeholder="例如：为了达芙妮 2（普装）")
+                new_location = st.selectbox("实物所在地点", ["仓库", "发货地"])
+                new_quantity = st.number_input("本数", min_value=1, max_value=10000, value=1, step=1)
+                new_note = st.text_input("到货备注", key="inv_new_note")
+                create_book = st.form_submit_button("登记")
+            if create_book:
+                book = new_book.strip()
                 if not book:
-                    st.error("请填写完整书名和版本。")
+                    st.error("请填写书名、册数和版本。")
+                elif book in existing:
+                    st.error("书单已有这款，请在上方搜索并点＋。")
                 else:
-                    inventory_save("receive", book, None, location, int(quantity), note)
-        with transfer_tab:
-            with st.form("inventory_transfer"):
-                move_book = st.selectbox("选择书款", sorted(set(stock["book_name"])) if not stock.empty else [], key="inv_move_book")
-                source = st.selectbox("从", ["仓库", "发货地"])
-                destination = "发货地" if source == "仓库" else "仓库"
-                st.write(f"移到：{destination}")
-                move_qty = st.number_input("移库本数", min_value=1, max_value=10000, value=1, step=1, key="inv_move_qty")
-                move_note = st.text_input("移库备注", key="inv_move_note")
-                moved = st.form_submit_button("确认移库", disabled=stock.empty, use_container_width=True)
-            if moved:
-                inventory_save("transfer", move_book, source, destination, int(move_qty), move_note)
-        with adjust_tab:
-            st.caption("盘点与实际不符时在此修正，原因会留在流水。")
-            with st.form("inventory_adjust"):
-                adjust_book = st.selectbox("书款", sorted(set(stock["book_name"])) if not stock.empty else [], key="inv_adjust_book")
-                adjust_place = st.selectbox("地点", ["仓库", "发货地"], key="inv_adjust_place")
-                direction = st.radio("方向", ["增加", "减少"], horizontal=True)
-                adjust_qty = st.number_input("修正本数", min_value=1, max_value=10000, value=1, step=1, key="inv_adjust_qty")
-                reason = st.text_input("盘点原因（必填）")
-                adjusted = st.form_submit_button("保存盘点修正", disabled=stock.empty, use_container_width=True)
-            if adjusted:
-                if not reason.strip():
-                    st.error("请填写盘点原因。")
-                else:
-                    action = "adjust_up" if direction == "增加" else "adjust_down"
-                    inventory_save(action, adjust_book,
-                                   adjust_place if action == "adjust_down" else None,
-                                   adjust_place if action == "adjust_up" else None,
-                                   int(adjust_qty), reason)
-        with history_tab:
-            try:
-                events = buyer_alias_client().table("inventory_events").select(
-                    "created_at,action,book_name,from_location,to_location,quantity,order_id,note"
-                ).order("created_at", desc=True).limit(200).execute().data or []
-                labels = {"receive":"到货","transfer":"移库","adjust_up":"盘盈","adjust_down":"盘亏","dispatch":"发货扣减","untracked_dispatch":"未建库存发货"}
-                for event in events:
-                    event["action"] = labels.get(event["action"], event["action"])
-                st.dataframe(pd.DataFrame(events), hide_index=True, use_container_width=True)
-            except Exception as exc:
-                st.error(f"读取流水失败：{exc}")
+                    inventory_save("receive", book, None, new_location, int(new_quantity), new_note)
+        with st.expander("🚚 两地移库"):
+            if not stock.empty:
+                with st.form("inventory_transfer"):
+                    move_book = st.selectbox("书款", sorted(lookup), key="inv_move_book")
+                    source = st.selectbox("从", ["仓库", "发货地"])
+                    destination = "发货地" if source == "仓库" else "仓库"
+                    st.write(f"移到 {destination} · 现有 {lookup.get(move_book, {}).get(source, 0)} 本")
+                    move_qty = st.number_input("移库本数", min_value=1, max_value=10000, value=1, step=1, key="inv_move_qty")
+                    moved = st.form_submit_button("确认移库")
+                if moved:
+                    inventory_save("transfer", move_book, source, destination, int(move_qty), "两地移库")
+            else:
+                st.info("先登记第一本实物。")
+        with st.expander("🧾 最近库存流水"):
+            if st.checkbox("载入流水", key="inv_load_history"):
+                try:
+                    events = buyer_alias_client().table("inventory_events").select(
+                        "created_at,action,book_name,from_location,to_location,quantity,order_id,note"
+                    ).order("created_at", desc=True).limit(100).execute().data or []
+                    labels = {"receive":"到货","transfer":"移库","adjust_up":"手动增加","adjust_down":"手动减少",
+                              "dispatch":"发货扣减","untracked_dispatch":"未建库存发货"}
+                    for event in events:
+                        event["action"] = labels.get(event["action"], event["action"])
+                    st.dataframe(pd.DataFrame(events), hide_index=True, use_container_width=True)
+                except Exception as exc:
+                    st.error(f"读取流水失败：{exc}")
 
 if tab0:
     st.subheader("🏠 訂單工作台｜收單 → 採購 → 付運費 → 登記發貨")
