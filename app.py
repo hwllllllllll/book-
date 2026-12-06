@@ -1103,9 +1103,6 @@ if tab_inventory:
         paid_transit = sum(bool(paid_count(name, "在途")) for name in names)
         paid_arrived = sum(bool(paid_count(name, "已到货")) for name in names)
         st.caption(f"已付运费在途 {paid_transit} 款 · 已到货 {paid_arrived} 款 · 有库存 {in_stock} 款。仓库＋登记到货；发货地＋从仓库移入。")
-        amount_choice = st.selectbox("每次增减／移库本数", [*range(1, 101), "自定义"], key="inv_operation_amount")
-        amount = int(st.number_input("自定义本数", min_value=1, max_value=10000, value=101, step=1,
-                                     key="inv_custom_amount")) if amount_choice == "自定义" else int(amount_choice)
         query = st.text_input("找书", placeholder="搜书名、册数或版本", key="inv_list_search")
         visible = [name for name in names if query.strip().casefold() in name.casefold()]
         page_size = 20
@@ -1113,7 +1110,7 @@ if tab_inventory:
         page = st.selectbox("页数", range(1, page_count + 1), key="inv_list_page") if page_count > 1 else 1
         st.caption(f"显示 {len(visible)} 款中的第 {page} 页；已付运费在途、已到货优先，同组有库存的靠前。")
         header_name, header_warehouse, header_shipping = st.columns([4, 2, 2])
-        header_name.markdown("**书名／版本**")
+        header_name.markdown("**书名／版本 · 本次操作本数**")
         header_warehouse.markdown("**仓库**")
         header_shipping.markdown("**发货地**")
         for book in visible[(page-1)*page_size:page*page_size]:
@@ -1124,9 +1121,19 @@ if tab_inventory:
                 tags.append(f"🚚 已付运费在途 {paid_count(book, '在途')} 本")
             if paid_count(book, "已到货"):
                 tags.append(f"📦 已到货 {paid_count(book, '已到货')} 本")
-            name_col.write(book)
+            title_col, amount_col = name_col.columns([3, 1], vertical_alignment="center")
+            title_col.write(book)
             if tags:
-                name_col.caption(" · ".join(tags))
+                title_col.caption(" · ".join(tags))
+            amount_choice = amount_col.selectbox(
+                f"{book} 本次操作本数", [*range(1, 101), "自定义"],
+                key=f"inv_amount_{digest}", label_visibility="collapsed",
+                format_func=lambda value: f"{value} 本" if isinstance(value, int) else value
+            )
+            amount = int(amount_col.number_input(
+                "自定义本数", min_value=1, max_value=10000, value=101, step=1,
+                key=f"inv_custom_{digest}"
+            )) if amount_choice == "自定义" else int(amount_choice)
             for location, column in [("仓库", warehouse_col), ("发货地", shipping_col)]:
                 qty = lookup.get(book, {}).get(location, 0)
                 minus, count, plus = column.columns([1, 1, 1], vertical_alignment="center")
