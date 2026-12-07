@@ -171,7 +171,7 @@ st.title("📚 圖書訂單管理")
 ORDER_COLUMNS = (
     "id,buyer_name,book_name,shop_name,status,"
     "price_sell,price_buy,shipping_fee,package_id,order_time,"
-    "stock_type,deadline"
+    "stock_type,deadline,xianyu_no"
 )
 
 @st.cache_resource
@@ -1464,27 +1464,46 @@ if tab_batch:
 
 if tab_orders:
     st.subheader("🔎 搜尋與編輯訂單")
+    if st.button("🔄 刷新订单", key="manage_refresh"):
+        clear_cached_data()
+        st.rerun()
     render_buyer_alias_manager(df)
     if df.empty:
         st.info("目前沒有可查詢的訂單。")
     else:
-        q=st.text_input("搜尋買家、書名或包裹編號", placeholder="輸入關鍵字")
+        q=st.text_input("搜尋編號、閒魚單號、買家、書名或包裹", placeholder="例如 588 或閒魚單號")
         c1,c2,c3=st.columns(3)
         with c1: sf=st.selectbox("訂單狀態",["全部"]+STATUSES, key="manage_status")
         with c2: kf=st.selectbox("類型",["全部","现货","预售"], key="manage_kind")
-        with c3: page=st.number_input("結果頁碼", min_value=1,value=1,step=1,key="manage_page")
         filtered=df.copy()
-        if q:
-            needle=re.escape(q.strip())
-            filtered=filtered[filtered[["buyer_name","buyer_name_original","book_name","package_id"]].fillna("").astype(str).apply(lambda col:col.str.contains(needle,case=False,regex=True)).any(axis=1)]
-        if sf!="全部": filtered=filtered[filtered["status"].eq(sf)]
-        if kf!="全部": filtered=filtered[filtered["stock_type"].eq(kf)]
-        filtered=filtered.sort_values("order_time", ascending=False)
+        query=q.strip()
+        exact_lookup=False
+        number=query.lstrip("#＃").strip()
+        if number.isdecimal():
+            exact_id=pd.to_numeric(df["id"],errors="coerce").eq(int(number))
+            exact_xianyu=df["xianyu_no"].fillna("").astype(str).eq(number)
+            if exact_id.any() or exact_xianyu.any():
+                filtered=df[exact_id | exact_xianyu]
+                exact_lookup=True
+        if query and not exact_lookup:
+            search_cols=["buyer_name","buyer_name_original","book_name","package_id","xianyu_no"]
+            matched=filtered[search_cols].fillna("").astype(str).apply(
+                lambda col: col.str.contains(query,case=False,regex=False)
+            ).any(axis=1)
+            filtered=filtered[matched]
+        if not exact_lookup:
+            if sf!="全部": filtered=filtered[filtered["status"].eq(sf)]
+            if kf!="全部": filtered=filtered[filtered["stock_type"].eq(kf)]
+        filtered=filtered.sort_values(["order_time","id"], ascending=[False,False])
         count=len(filtered); pages=max(1,(count+49)//50)
+        page_key=hashlib.sha256(json.dumps([query,sf,kf],ensure_ascii=False).encode()).hexdigest()[:12]
+        with c3: page=st.number_input("結果頁碼",min_value=1,max_value=pages,value=1,step=1,key=f"manage_page_{page_key}")
         st.caption(f"找到 {count} 筆，每頁顯示 50 筆，共 {pages} 頁")
+        if exact_lookup:
+            st.caption("完整編號查找已涵蓋所有狀態和類型。")
         shown=filtered.iloc[(int(page)-1)*50:int(page)*50]
         if not shown.empty:
-            st.dataframe(shown[["id","buyer_name","book_name","status","price_sell","price_buy","purchase_vendor","package_id","order_time"]].rename(columns={"id":"編號","buyer_name":"買家","book_name":"書籍","status":"狀態","price_sell":"售價 RMB","price_buy":"採購價 HKD","purchase_vendor":"下單平台","package_id":"包裹","order_time":"下單時間"}), use_container_width=True,hide_index=True)
+            st.dataframe(shown[["id","xianyu_no","buyer_name","book_name","status","price_sell","price_buy","purchase_vendor","package_id","order_time"]].rename(columns={"id":"編號","xianyu_no":"閒魚單號","buyer_name":"買家","book_name":"書籍","status":"狀態","price_sell":"售價 RMB","price_buy":"採購價 HKD","purchase_vendor":"下單平台","package_id":"包裹","order_time":"下單時間"}), use_container_width=True,hide_index=True)
             chosen=st.selectbox("選擇要修改的訂單編號",shown["id"].astype(int).tolist(),format_func=lambda x:f'#{x} · '+str(shown.loc[shown["id"].eq(x),"buyer_name"].iloc[0])+' · '+str(shown.loc[shown["id"].eq(x),"book_name"].iloc[0]))
             selected=shown.loc[shown["id"].eq(chosen)].iloc[0]
             with st.form(f"edit_order_{chosen}"):
