@@ -404,7 +404,8 @@ def load_data():
         result["purchase_vendor"] = result["purchase_vendor"].fillna("")
 
         if not result.empty and "order_time" in result.columns:
-            result["order_time"] = pd.to_datetime(result["order_time"], errors="coerce")
+            # 旧记录用 ISO 的 T 分隔符，新记录用空格；逐行解析可避免后者整批变成 NaT。
+            result["order_time"] = pd.to_datetime(result["order_time"], errors="coerce", format="mixed")
             result = result.sort_values("order_time", ascending=True)
 
         for col in ["price_sell", "price_buy", "shipping_fee"]:
@@ -1494,11 +1495,11 @@ if tab_orders:
         if not exact_lookup:
             if sf!="全部": filtered=filtered[filtered["status"].eq(sf)]
             if kf!="全部": filtered=filtered[filtered["stock_type"].eq(kf)]
-        filtered=filtered.sort_values(["order_time","id"], ascending=[False,False])
+        filtered=filtered.sort_values("id",ascending=False)
         count=len(filtered); pages=max(1,(count+49)//50)
         page_key=hashlib.sha256(json.dumps([query,sf,kf],ensure_ascii=False).encode()).hexdigest()[:12]
         with c3: page=st.number_input("結果頁碼",min_value=1,max_value=pages,value=1,step=1,key=f"manage_page_{page_key}")
-        st.caption(f"找到 {count} 筆，每頁顯示 50 筆，共 {pages} 頁")
+        st.caption(f"找到 {count} 筆，按系統編號由新到舊排列；每頁顯示 50 筆，共 {pages} 頁")
         if exact_lookup:
             st.caption("完整編號查找已涵蓋所有狀態和類型。")
         shown=filtered.iloc[(int(page)-1)*50:int(page)*50]
