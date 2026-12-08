@@ -334,6 +334,40 @@ grant select, insert, update, delete on public.buyer_aliases to service_role;"""
 
 
 DISPATCH_SQL = "alter table public.orders\n add column if not exists purchase_order_date date,\n add column if not exists recipient_name text,\n add column if not exists postage_paid_at timestamptz,\n add column if not exists taken_at timestamptz,\n add column if not exists packed_at timestamptz,\n add column if not exists packing_ref text,\n add column if not exists allocation_note text,\n add column if not exists shipping_notified_at timestamptz,\n add column if not exists purchase_vendor text;\n\ncreate table if not exists public.dispatch_events (\n event_id uuid primary key,\n created_at timestamptz not null default now(),\n kind text not null,\n order_ids bigint[] not null,\n reason text not null default '',\n before_data jsonb not null,\n after_data jsonb not null\n);\nalter table public.dispatch_events enable row level security;\nrevoke all on public.dispatch_events from anon, authenticated;\ngrant select, insert on public.dispatch_events to service_role;\n\ncreate or replace function public.dispatch_update(\n p_request uuid, p_expected jsonb, p_action text,\n p_value text default '', p_reason text default ''\n) returns uuid language plpgsql security invoker set search_path=public as $$\ndeclare\n ids bigint[]; n integer; r public.orders%rowtype; expected jsonb;\n before_rows jsonb; after_rows jsonb; stamp timestamptz:=now(); ref text;\nbegin\n perform pg_advisory_xact_lock(hashtextextended(p_request::text,0));\n if exists(select 1 from public.dispatch_events where event_id=p_request) then return p_request; end if;\n if jsonb_typeof(p_expected) is distinct from 'array' or jsonb_array_length(p_expected)=0 then raise exception '请选择订单'; end if;\n select array_agg(distinct (x->>'id')::bigint) into ids from jsonb_array_elements(p_expected) x;\n if cardinality(ids)<>jsonb_array_length(p_expected) then raise exception '订单编号重复'; end if;\n perform id from public.orders where id=any(ids) order by id for update;\n select count(*) into n from public.orders where id=any(ids);\n if n<>cardinality(ids) then raise exception '部分订单已不存在'; end if;\n for expected in select value from jsonb_array_elements(p_expected) loop\n  select * into r from public.orders where id=(expected->>'id')::bigint;\n  if not (to_jsonb(r) @> expected) then raise exception '订单 #% 已变动，请刷新后重试',r.id; end if;\n  if r.taken_at is not null or r.status in ('卖家已发货','已完结') then raise exception '订单 #% 已带走或已发货，不可修改分配',r.id; end if;\n  if p_action in ('notify','unnotify','pack','unpack','take') and r.status is distinct from '已到货' then raise exception '订单 #% 尚未签收',r.id; end if;\n  if p_action='take' then\n   if r.postage_paid_at is null or nullif(trim(r.recipient_name),'') is null then\n    raise exception '订单 #% 发货前须已补邮、填写收件人',r.id;\n   end if;\n   if r.packed_at is null and not exists(\n    select 1 from public.inventory_stock\n     where book_name=trim(r.book_name) and location='发货地' and quantity>0\n   ) then\n    raise exception '订单 #% 未确认打包，且发货地无这款库存',r.id;\n   end if;\n  end if;\n end loop;\n select jsonb_agg(to_jsonb(o) order by id) into before_rows from public.orders o where id=any(ids);\n case p_action\n when 'purchase_date' then\n  if nullif(trim(p_value),'') is null or p_value::date > (now() at time zone 'Asia/Hong_Kong')::date then raise exception '请填写真实采购日期，不可晚于今天'; end if;\n  if exists(select 1 from public.orders where id=any(ids) and (stock_type is null or stock_type not in ('预售','預售') or status is null or status not in ('我方已下单','官方已发货','已合包','在途','已到达我方仓库','已到货'))) then raise exception '仅能给已采购的预售订单补填采购日期'; end if;\n  update public.orders set purchase_order_date=p_value::date,deadline=p_value::date+15 where id=any(ids);\n when 'recipient' then\n  if nullif(trim(p_value),'') is null then raise exception '请填写收件人姓名'; end if;\n  update public.orders set\n   packed_at=case when recipient_name is distinct from trim(p_value) then null else packed_at end,\n   packing_ref=case when recipient_name is distinct from trim(p_value) then null else packing_ref end,\n   recipient_name=trim(p_value) where id=any(ids);\n when 'notify' then update public.orders set shipping_notified_at=coalesce(shipping_notified_at,stamp) where id=any(ids);\n when 'unnotify' then update public.orders set shipping_notified_at=null where id=any(ids);\n when 'pay' then update public.orders set postage_paid_at=coalesce(postage_paid_at,stamp) where id=any(ids);\n when 'unpay' then update public.orders set postage_paid_at=null where id=any(ids);\n when 'pack' then\n  ref:=coalesce(nullif(trim(p_value),''),'打包-'||substr(p_request::text,1,8));\n  update public.orders set packed_at=stamp,packing_ref=ref where id=any(ids);\n when 'unpack' then update public.orders set packed_at=null,packing_ref=null where id=any(ids);\n when 'take' then update public.orders set taken_at=stamp,status='卖家已发货' where id=any(ids);\n else raise exception '不支持的操作';\n end case;\n select jsonb_agg(to_jsonb(o) order by id) into after_rows from public.orders o where id=any(ids);\n insert into public.dispatch_events(event_id,kind,order_ids,reason,before_data,after_data)\n values(p_request,p_action,ids,coalesce(p_reason,''),before_rows,after_rows);\n return p_request;\nend; $$;\nrevoke all on function public.dispatch_update(uuid,jsonb,text,text,text) from public,anon,authenticated;\ngrant execute on function public.dispatch_update(uuid,jsonb,text,text,text) to service_role;\n\ncreate or replace function public.dispatch_swap(\n p_request uuid, p_a jsonb, p_b jsonb, p_mode text,\n p_reason text, p_same_item boolean, p_packed_ack boolean, p_notice_ack boolean\n) returns uuid language plpgsql security invoker set search_path=public as $$\ndeclare\n a public.orders%rowtype; b public.orders%rowtype;\n aid bigint:=(p_a->>'id')::bigint; bid bigint:=(p_b->>'id')::bigint;\n before_rows jsonb; after_rows jsonb; arrived_package text; was_packed boolean;\nbegin\n perform pg_advisory_xact_lock(hashtextextended(p_request::text,0));\n if exists(select 1 from public.dispatch_events where event_id=p_request) then return p_request; end if;\n if aid is null or bid is null or aid=bid then raise exception '请选择两笔不同订单'; end if;\n if not coalesce(p_same_item,false) or nullif(trim(p_reason),'') is null then raise exception '请核对同书同版本并填写原因'; end if;\n perform id from public.orders where id in (aid,bid) order by id for update;\n select * into a from public.orders where id=aid;\n if not found then raise exception '接货订单不存在'; end if;\n select * into b from public.orders where id=bid;\n if not found then raise exception '让货订单不存在'; end if;\n if not (to_jsonb(a) @> p_a) or not (to_jsonb(b) @> p_b) then raise exception '订单已变动，请刷新后重新核对'; end if;\n if a.taken_at is not null or b.taken_at is not null or a.status in ('卖家已发货','已完结') or b.status is distinct from '已到货' then raise exception '已带走或未签收的实物不能让货'; end if;\n if a.status is null or a.status not in ('我方已下单','官方已发货','已合包','在途','已到达我方仓库','已到货') then raise exception '接货订单须已采购'; end if;\n if coalesce(trim(a.buyer_name),'') in ('','暂无','暫無') or coalesce(trim(b.buyer_name),'') in ('','暂无','暫無') or a.buyer_name=b.buyer_name then raise exception '请选择不同买家'; end if;\n if b.postage_paid_at is not null then raise exception '让货订单已补邮，不可让给其他人'; end if;\n if p_mode='paid' then\n  if a.postage_paid_at is null then raise exception '接货买家尚未补邮'; end if;\n elsif p_mode='fifo' then\n  if a.status='已到货' or a.order_time is null or b.order_time is null or (a.order_time,a.id)>=(b.order_time,b.id) then raise exception '先下单优先仅适用于更早下单且未到货的订单'; end if;\n elsif p_mode<>'manual' or p_mode is null then raise exception '未知调货方式'; end if;\n was_packed:=a.packed_at is not null or b.packed_at is not null;\n if was_packed and not coalesce(p_packed_ack,false) then raise exception '已打包：请确认拆包、重新核对收件人及更换面单'; end if;\n if b.shipping_notified_at is not null and not coalesce(p_notice_ack,false) then raise exception '让货买家已收到通知，请确认延期安排'; end if;\n if a.status<>'已到货' and coalesce(trim(a.package_id),'')='' then raise exception '请先补齐接货订单的待到货包裹编号'; end if;\n arrived_package:=b.package_id;\n if coalesce(trim(arrived_package),'')='' or (arrived_package=a.package_id and a.status<>'已到货') then arrived_package:='调货已到-'||p_request::text; end if;\n before_rows:=jsonb_build_array(to_jsonb(a),to_jsonb(b));\n update public.orders set status=b.status,package_id=arrived_package,price_buy=b.price_buy,\n  shipping_fee=b.shipping_fee,purchase_vendor=b.purchase_vendor,\n  shipping_notified_at=null,packed_at=null,packing_ref=null,\n  allocation_note='已调入订单 #'||b.id||' 的实物；'||p_reason where id=a.id;\n update public.orders set status=a.status,package_id=a.package_id,price_buy=a.price_buy,\n  shipping_fee=a.shipping_fee,purchase_vendor=a.purchase_vendor,\n  shipping_notified_at=null,packed_at=null,packing_ref=null,\n  allocation_note=case when a.status='已到货' then '已让出原打包实物，接手另一已到货件；' else '调货后待到货，接手包裹 '||a.package_id||'；' end||p_reason where id=b.id;\n -- Buyer identity, recipient, sale price, order time and postage payment stay with each order.\n select jsonb_agg(to_jsonb(o) order by id) into after_rows from public.orders o where id in (aid,bid);\n insert into public.dispatch_events(event_id,kind,order_ids,reason,before_data,after_data)\n values(p_request,'swap_'||p_mode,array[aid,bid],p_reason,before_rows,after_rows);\n return p_request;\nend; $$;\nrevoke all on function public.dispatch_swap(uuid,jsonb,jsonb,text,text,boolean,boolean,boolean) from public,anon,authenticated;\ngrant execute on function public.dispatch_swap(uuid,jsonb,jsonb,text,text,boolean,boolean,boolean) to service_role;\n-- Retire the old swap entry point: it did not guard postage payment or taken items.\ndrop function if exists public.swap_order_allocation(uuid,bigint,bigint,jsonb,jsonb,timestamptz,timestamptz,text,boolean);\nnotify pgrst,'reload schema';\n"
+DIRECT_SHIP_SQL = """
+create or replace function public.dispatch_ship_direct(
+ p_request uuid, p_expected jsonb, p_reason text default ''
+) returns uuid language plpgsql security invoker set search_path=public as $$
+declare
+ ids bigint[]; n integer; r public.orders%rowtype; expected jsonb;
+ before_rows jsonb; after_rows jsonb; stamp timestamptz:=now();
+begin
+ perform pg_advisory_xact_lock(hashtextextended(p_request::text,0));
+ if exists(select 1 from public.dispatch_events where event_id=p_request) then return p_request; end if;
+ if jsonb_typeof(p_expected) is distinct from 'array' or jsonb_array_length(p_expected)=0 then raise exception '请选择订单'; end if;
+ select array_agg(distinct (x->>'id')::bigint) into ids from jsonb_array_elements(p_expected) x;
+ if cardinality(ids)<>jsonb_array_length(p_expected) then raise exception '订单编号重复'; end if;
+ perform id from public.orders where id=any(ids) order by id for update;
+ select count(*) into n from public.orders where id=any(ids);
+ if n<>cardinality(ids) then raise exception '部分订单已不存在'; end if;
+ for expected in select value from jsonb_array_elements(p_expected) loop
+   select * into r from public.orders where id=(expected->>'id')::bigint;
+   if not (to_jsonb(r) @> expected) then raise exception '订单 #% 已变动，请刷新后重试',r.id; end if;
+   if r.taken_at is not null or r.status in ('卖家已发货','已完结') then raise exception '订单 #% 已登记发货',r.id; end if;
+   if nullif(trim(r.book_name),'') is null then raise exception '订单 #% 缺少书名',r.id; end if;
+ end loop;
+ select jsonb_agg(to_jsonb(o) order by id) into before_rows from public.orders o where id=any(ids);
+ -- Existing inventory_order_dispatch trigger atomically deducts tracked shipping stock.
+ update public.orders set taken_at=stamp,status='卖家已发货' where id=any(ids);
+ select jsonb_agg(to_jsonb(o) order by id) into after_rows from public.orders o where id=any(ids);
+ insert into public.dispatch_events(event_id,kind,order_ids,reason,before_data,after_data)
+ values(p_request,'ship_direct',ids,coalesce(nullif(trim(p_reason),''),'直接已发货：免补邮／打包'),before_rows,after_rows);
+ return p_request;
+end; $$;
+revoke all on function public.dispatch_ship_direct(uuid,jsonb,text) from public,anon,authenticated;
+grant execute on function public.dispatch_ship_direct(uuid,jsonb,text) to service_role;
+notify pgrst,'reload schema';
+"""
 DISPATCH_FIELDS = ['purchase_order_date', 'recipient_name', 'postage_paid_at', 'taken_at', 'packed_at', 'packing_ref', 'allocation_note']
 
 def notification_summary(orders):
@@ -534,7 +568,7 @@ def dispatch_call(name, params):
         buyer_alias_client().rpc(name, {'p_request': st.session_state[key], **params}).execute()
         del st.session_state[key]
         clear_cached_data()
-        st.session_state['dispatch_success'] = ('已保存。调货后请重新核对打包、收件人及面单。' if name == 'dispatch_swap' else ('已登记发货，已发订单已从名字板移除。' if params.get('p_action') == 'take' else '已保存所选订单的记录。'))
+        st.session_state['dispatch_success'] = ('已保存。调货后请重新核对打包、收件人及面单。' if name == 'dispatch_swap' else ('已直接登记发货；库存已按登记情况处理。' if name == 'dispatch_ship_direct' else ('已登记发货，已发订单已从名字板移除。' if params.get('p_action') == 'take' else '已保存所选订单的记录。')))
         st.rerun()
     except Exception as exc:
         clear_cached_data()
@@ -646,7 +680,7 @@ def render_dispatch_panel(orders):
     if not DISPATCH_READY or st.checkbox('显示数据库升级说明', key='clip_setup'):
         with st.expander('首次升级：复制 SQL 到 Supabase 执行', expanded=not DISPATCH_READY):
             st.write('在订单程序对应的 Supabase 项目 → SQL Editor 执行下面整段 SQL，再刷新。')
-            st.code(DISPATCH_SQL, language='sql')
+            st.code(DISPATCH_SQL + "\n" + DIRECT_SHIP_SQL, language='sql')
             st.caption('如需服务端密钥，在 Streamlit Secrets 设置同项目 BUYER_ALIAS_SERVICE_KEY。')
     if not DISPATCH_READY:
         st.info('请先完成数据库升级。')
@@ -768,8 +802,13 @@ def render_dispatch_panel(orders):
                     if arrived:
                         if st.button('发货', key='quick_ship_'+key, type='primary', disabled=not ready, use_container_width=True):
                             dispatch_call('dispatch_update', {'p_expected':group['_dispatch_snapshot'].tolist(), 'p_action':'take', 'p_value':'', 'p_reason':'名字板：直接登记发货'})
+                        if st.button('直接已发货（免补邮／打包）', key='quick_ship_direct_'+key, use_container_width=True):
+                            dispatch_call('dispatch_ship_direct', {
+                                'p_expected':group['_dispatch_snapshot'].tolist(),
+                                'p_reason':'名字板：直接已发货（免补邮／打包）'
+                            })
                         if not recipient_ready:
-                            st.caption('先在「查看订单」填写收件人')
+                            st.caption('普通发货需先在「查看订单」填写收件人')
                         if not packed:
                             if st.button('确认打包／面单', key='quick_pack_'+key, use_container_width=True):
                                 dispatch_call('dispatch_update', {'p_expected':group['_dispatch_snapshot'].tolist(), 'p_action':'pack', 'p_value':'', 'p_reason':'名字板：已核对打包及面单'})
@@ -822,8 +861,8 @@ def render_dispatch_details(group, buyer, buyer_orders=None):
     display = group[['id','book_name','shop_name','status','shipping_notified_at','postage_paid_at','packed_at','packing_ref','allocation_note']].rename(columns={'id':'订单号','book_name':'书名／版本','stock_type':'类型','shop_name':'店铺','status':'状态','recipient_name':'收件人姓名','shipping_notified_at':'通知时间','postage_paid_at':'补邮时间','packed_at':'打包时间','packing_ref':'打包标记','allocation_note':'调货备注'})
     display['截止日期'] = [deadline_label(shipping_deadline(r)) for _, r in group.iterrows()]
     st.dataframe(display, hide_index=True, use_container_width=True)
-    action_label = st.selectbox('操作', ['填写收件人姓名','补填／修改采购日期','标记已通知','标记已补邮','确认已打包／重贴面单','发货','撤回通知','撤回补邮','撤回打包'], key='clip_action_'+key)
-    action = {'填写收件人姓名':'recipient','补填／修改采购日期':'purchase_date','标记已通知':'notify','标记已补邮':'pay','确认已打包／重贴面单':'pack','发货':'take','撤回通知':'unnotify','撤回补邮':'unpay','撤回打包':'unpack'}[action_label]
+    action_label = st.selectbox('操作', ['填写收件人姓名','补填／修改采购日期','标记已通知','标记已补邮','确认已打包／重贴面单','发货','直接已发货（免补邮／打包）','撤回通知','撤回补邮','撤回打包'], key='clip_action_'+key)
+    action = {'填写收件人姓名':'recipient','补填／修改采购日期':'purchase_date','标记已通知':'notify','标记已补邮':'pay','确认已打包／重贴面单':'pack','发货':'take','直接已发货（免补邮／打包）':'ship_direct','撤回通知':'unnotify','撤回补邮':'unpay','撤回打包':'unpack'}[action_label]
     value = ''
     if action == 'recipient':
         selected = buyer_orders
@@ -842,13 +881,18 @@ def render_dispatch_details(group, buyer, buyer_orders=None):
             st.caption('仅修改所选且已采购的订单，截止日自动加 15 天。旧包裹编号不能可靠还原采购年份，不会据此猜日期。')
         if action == 'pack':
             value = st.text_input('打包标记／袋号（可留空）', key='clip_packing_'+key)
-    if action == 'take' and not selected.empty:
+    if action in ('take','ship_direct') and not selected.empty:
         hint = stock_hint(selected['book_name'].tolist(), group)
         if hint:
             st.caption("库存核对：" + hint)
-        st.caption("发货地有库存的书无需确认打包，发货时自动扣减；其他书仍须确认打包。")
+        st.caption("发货地有库存的书发货时自动扣减；库存不足会拒绝登记。")
+        if action == 'ship_direct':
+            st.caption("直接发货不要求补邮、收件人或打包确认；仅在货物确实已寄出时使用。")
     if st.button('保存：'+action_label, disabled=selected.empty or (action in ('recipient','purchase_date') and not value.strip()), key='clip_save_'+key):
-        dispatch_call('dispatch_update', {'p_expected':selected['_dispatch_snapshot'].tolist(), 'p_action':action, 'p_value':value.strip(), 'p_reason':action_label})
+        if action == 'ship_direct':
+            dispatch_call('dispatch_ship_direct', {'p_expected':selected['_dispatch_snapshot'].tolist(), 'p_reason':action_label})
+        else:
+            dispatch_call('dispatch_update', {'p_expected':selected['_dispatch_snapshot'].tolist(), 'p_action':action, 'p_value':value.strip(), 'p_reason':action_label})
 
 
 def make_package_id(kind, orders_df):
@@ -1512,7 +1556,8 @@ if tab_orders:
                 with ea:
                     ebuyer=st.text_input("買家帳號",value=str(selected["buyer_name"] or ""))
                     ebook=st.text_input("書名（包含版本）",value=str(selected["book_name"] or ""))
-                    estat=st.selectbox("狀態",STATUSES,index=STATUSES.index(selected["status"]) if selected["status"] in STATUSES else 0)
+                    edit_statuses = STATUSES if selected["status"] in FINISHED_STATUSES else [s for s in STATUSES if s not in FINISHED_STATUSES]
+                    estat=st.selectbox("狀態",edit_statuses,index=edit_statuses.index(selected["status"]) if selected["status"] in edit_statuses else 0)
                 with eb:
                     eshop=st.selectbox("店鋪",SHOPS,index=SHOPS.index(selected["shop_name"]) if selected["shop_name"] in SHOPS else 0)
                     ekind=st.selectbox("商品類型",["现货","预售"],index=0 if selected["stock_type"]=="现货" else 1)
@@ -1524,6 +1569,13 @@ if tab_orders:
                         vendor_options.append(current_vendor)
                     evendor = st.selectbox("下單平台", vendor_options, index=vendor_options.index(current_vendor), format_func=lambda x: x or "未記錄", disabled=not ORDER_FEATURES_READY)
                 update=st.form_submit_button("💾 保存修改",type="primary", disabled=pd.notna(selected.get("taken_at")))
+            if selected["status"] not in FINISHED_STATUSES and pd.isna(selected.get("taken_at")):
+                st.caption("货物确实寄出时可直接登记；无需先点补邮或打包。已登记的发货地库存会自动扣减，库存不足会提示。其他资料请先保存修改。")
+                if st.button("🚚 直接已发货（免补邮／打包）", key=f"manage_direct_ship_{chosen}"):
+                    dispatch_call('dispatch_ship_direct', {
+                        'p_expected':[selected['_dispatch_snapshot']],
+                        'p_reason':'订单管理：直接已发货（免补邮／打包）'
+                    })
             if update:
                 if estat in FINISHED_STATUSES and selected["status"] not in FINISHED_STATUSES:
                     st.error("请在发货看板登记已带走，以核对收件人及补邮记录。")
