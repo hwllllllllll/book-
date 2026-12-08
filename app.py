@@ -2272,7 +2272,7 @@ if tab5:
             # B. 在途：只显示已经付过运费的包裹
             # =====================================================
             st.markdown("## 🚚 B. 在途")
-            st.caption("这里就是你真正需要等待签收的包裹。到货后直接点对应包裹的【签收】，不用回上面重新找。")
+            st.caption("包裹签收后，每笔订单对应书款会自动给仓库库存＋1，写入库存流水；重复点击不会重复入库。")
 
             transit_ids = package_index.loc[
                 package_index["status_set"].apply(lambda x: "在途" in x),
@@ -2303,10 +2303,26 @@ if tab5:
                             st.dataframe(detail, hide_index=True, use_container_width=True)
 
                         if st.button("📦 包裹已到达 → 一键签收", type="primary", use_container_width=True, key=f"arrive_{pkg_id}"):
-                            batch_update_orders(g.loc[g["status"].eq("在途") & g["taken_at"].isna(), "id"].tolist(), {"status": "已到货"})
-                            clear_cached_data()
-                            st.success(f"✅ {pkg_id} 已签收！现在会自动从【在途】移除，并进入后续发货流程。")
-                            st.rerun()
+                            to_receive = g.loc[g["status"].eq("在途") & g["taken_at"].isna()]
+                            expected = [
+                                {"id":int(row["id"]), "book_name":str(row["book_name"]),
+                                 "package_id":str(row["package_id"]), "status":"在途"}
+                                for _, row in to_receive.iterrows()
+                            ]
+                            try:
+                                result = buyer_alias_client().rpc("receive_shipping_package", {
+                                    "p_request":str(uuid.uuid4()),
+                                    "p_package_id":pkg_id,
+                                    "p_expected":expected,
+                                }).execute()
+                                if int(result.data) != len(expected):
+                                    raise ValueError("签收笔数不符，请刷新后核对")
+                                clear_cached_data()
+                                st.success(f"✅ {pkg_id} 已签收，{len(expected)} 本已自动计入仓库库存。")
+                                st.rerun()
+                            except Exception as exc:
+                                clear_cached_data()
+                                st.error(f"签收及库存入账未完成：{exc}。请刷新核对，勿手动重复加库存。")
             else:
                 st.success("📭 目前没有在途包裹。")
 
