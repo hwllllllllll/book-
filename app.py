@@ -825,6 +825,12 @@ def render_dispatch_panel(orders):
                 render_dispatch_details(groups[detail_buyer], detail_buyer, buyer_live_orders[detail_buyer])
 
 
+def dispatch_order_time_label(value):
+    if pd.isna(value):
+        return '未记录'
+    return value.strftime('%Y-%m-%d %H:%M:%S')
+
+
 def clip_manifest_html(group, buyer_orders=None):
     """Show one recipient heading; list only the current action's book scope."""
     import html
@@ -842,7 +848,10 @@ def clip_manifest_html(group, buyer_orders=None):
     if any(d is None for d in dates):
         blocks.append('<div class="clip-book">有订单缺少起算日期，请在查看订单中补填采购日期。</div>')
     for (book, status), items in group.groupby(['book_name', 'status'], sort=False, dropna=False):
-        ids = '、'.join('#' + str(int(i)) for i in items['id'])
+        time_lines = []
+        for ordered_at, same_time in items.groupby('order_time', sort=False, dropna=False):
+            ids = '、'.join('#' + str(int(i)) for i in same_time['id'])
+            time_lines.append(f'{ids} · 买家下单：{dispatch_order_time_label(ordered_at)}')
         label = f'{book} ×{len(items)}'
         if status != '已到货':
             label += f'（{status}）'
@@ -850,7 +859,8 @@ def clip_manifest_html(group, buyer_orders=None):
         due_text = '；'.join(deadline_label(d) for d in deadlines) or '截止待补录'
         if deadlines and any(shipping_deadline(r) is None for _, r in items.iterrows()):
             due_text += '；部分截止待补录'
-        blocks.append('<div class="clip-book">' + html.escape(label) + '<br><small>' + html.escape(ids) + '<br>截止：' + html.escape(due_text) + '</small></div>')
+        order_lines = '<br>'.join(html.escape(line) for line in time_lines)
+        blocks.append('<div class="clip-book">' + html.escape(label) + '<br><small>' + order_lines + '<br>截止：' + html.escape(due_text) + '</small></div>')
     return ''.join(blocks)
 
 
@@ -859,6 +869,7 @@ def render_dispatch_details(group, buyer, buyer_orders=None):
     scope = json.dumps([str(buyer), [int(i) for i in group['id']]], ensure_ascii=False)
     key = hashlib.sha256(scope.encode()).hexdigest()[:16]
     display = group[['id','book_name','shop_name','status','shipping_notified_at','postage_paid_at','packed_at','packing_ref','allocation_note']].rename(columns={'id':'订单号','book_name':'书名／版本','stock_type':'类型','shop_name':'店铺','status':'状态','recipient_name':'收件人姓名','shipping_notified_at':'通知时间','postage_paid_at':'补邮时间','packed_at':'打包时间','packing_ref':'打包标记','allocation_note':'调货备注'})
+    display.insert(2, '买家下单时间', group['order_time'].map(dispatch_order_time_label))
     display['截止日期'] = [deadline_label(shipping_deadline(r)) for _, r in group.iterrows()]
     st.dataframe(display, hide_index=True, use_container_width=True)
     action_label = st.selectbox('操作', ['填写收件人姓名','补填／修改采购日期','标记已通知','标记已补邮','确认已打包／重贴面单','发货','直接已发货（免补邮／打包）','撤回通知','撤回补邮','撤回打包'], key='clip_action_'+key)
