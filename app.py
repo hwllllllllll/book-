@@ -341,6 +341,7 @@ create or replace function public.dispatch_ship_direct(
 declare
  ids bigint[]; n integer; r public.orders%rowtype; expected jsonb;
  before_rows jsonb; after_rows jsonb; stamp timestamptz:=now();
+ item record; shipping_stock integer; warehouse_stock integer; to_move integer;
 begin
  perform pg_advisory_xact_lock(hashtextextended(p_request::text,0));
  if exists(select 1 from public.dispatch_events where event_id=p_request) then return p_request; end if;
@@ -357,7 +358,32 @@ begin
    if nullif(trim(r.book_name),'') is null then raise exception '订单 #% 缺少书名',r.id; end if;
  end loop;
  select jsonb_agg(to_jsonb(o) order by id) into before_rows from public.orders o where id=any(ids);
- -- Existing inventory_order_dispatch trigger atomically deducts tracked shipping stock.
+ -- Lock books in a consistent order and move only the shipping shortfall.
+ for item in
+   select trim(o.book_name) as name, count(*)::integer as needed
+   from public.orders o
+   where o.id=any(ids)
+     and not exists(select 1 from public.inventory_events e where e.order_id=o.id)
+   group by 1 order by 1
+ loop
+   perform pg_advisory_xact_lock(hashtextextended(item.name,4242));
+   select max(quantity) filter (where location='发货地'),
+          max(quantity) filter (where location='仓库')
+     into shipping_stock, warehouse_stock
+     from public.inventory_stock where book_name=item.name;
+   -- Historical titles without inventory still use the existing untracked dispatch path.
+   if shipping_stock is null and warehouse_stock is null then continue; end if;
+   to_move := item.needed-coalesce(shipping_stock,0);
+   if to_move>coalesce(warehouse_stock,0) then
+     raise exception '库存不足：% 需要 % 本，发货地 % 本，仓库 % 本',
+       item.name,item.needed,coalesce(shipping_stock,0),coalesce(warehouse_stock,0);
+   end if;
+   if to_move>0 then
+     perform public.inventory_change(gen_random_uuid(),'transfer',item.name,
+       '仓库','发货地',to_move,'直接发货自动移库 · '||p_request::text);
+   end if;
+ end loop;
+ -- The dispatch trigger deducts from shipping stock in the same transaction.
  update public.orders set taken_at=stamp,status='卖家已发货' where id=any(ids);
  select jsonb_agg(to_jsonb(o) order by id) into after_rows from public.orders o where id=any(ids);
  insert into public.dispatch_events(event_id,kind,order_ids,reason,before_data,after_data)
@@ -568,7 +594,7 @@ def dispatch_call(name, params):
         buyer_alias_client().rpc(name, {'p_request': st.session_state[key], **params}).execute()
         del st.session_state[key]
         clear_cached_data()
-        st.session_state['dispatch_success'] = ('已保存。调货后请重新核对打包、收件人及面单。' if name == 'dispatch_swap' else ('已直接登记发货；库存已按登记情况处理。' if name == 'dispatch_ship_direct' else ('已登记发货，已发订单已从名字板移除。' if params.get('p_action') == 'take' else '已保存所选订单的记录。')))
+        st.session_state['dispatch_success'] = ('已保存。调货后请重新核对打包、收件人及面单。' if name == 'dispatch_swap' else ('已直接登记发货，已移出待发货清单。' if name == 'dispatch_ship_direct' else ('已登记发货，已发订单已从名字板移除。' if params.get('p_action') == 'take' else '已保存所选订单的记录。')))
         st.rerun()
     except Exception as exc:
         clear_cached_data()
@@ -798,7 +824,7 @@ def render_dispatch_panel(orders):
                         if st.button('标记补邮', key='quick_pay_'+key, use_container_width=True):
                             dispatch_call('dispatch_update', {'p_expected':unpaid['_dispatch_snapshot'].tolist(), 'p_action':'pay', 'p_value':'', 'p_reason':'名字板：标记补邮'})
                     if shortage:
-                        st.warning("先移库／补录库存：" + "；".join(shortage))
+                        st.warning("普通发货需先移库／补录：" + "；".join(shortage))
                     if arrived:
                         if st.button('发货', key='quick_ship_'+key, type='primary', disabled=not ready, use_container_width=True):
                             dispatch_call('dispatch_update', {'p_expected':group['_dispatch_snapshot'].tolist(), 'p_action':'take', 'p_value':'', 'p_reason':'名字板：直接登记发货'})
@@ -893,12 +919,13 @@ def render_dispatch_details(group, buyer, buyer_orders=None):
         if action == 'pack':
             value = st.text_input('打包标记／袋号（可留空）', key='clip_packing_'+key)
     if action in ('take','ship_direct') and not selected.empty:
-        hint = stock_hint(selected['book_name'].tolist(), group)
-        if hint:
-            st.caption("库存核对：" + hint)
-        st.caption("发货地有库存的书发货时自动扣减；库存不足会拒绝登记。")
         if action == 'ship_direct':
-            st.caption("直接发货不要求补邮、收件人或打包确认；仅在货物确实已寄出时使用。")
+            st.caption("直接已发货会先用发货地库存，缺的从仓库自动移库再扣减。两地库存不足时会提示。")
+        else:
+            hint = stock_hint(selected['book_name'].tolist(), group)
+            if hint:
+                st.caption("库存核对：" + hint)
+            st.caption("发货地有库存的书发货时自动扣减；库存不足会拒绝登记。")
     if st.button('保存：'+action_label, disabled=selected.empty or (action in ('recipient','purchase_date') and not value.strip()), key='clip_save_'+key):
         if action == 'ship_direct':
             dispatch_call('dispatch_ship_direct', {'p_expected':selected['_dispatch_snapshot'].tolist(), 'p_reason':action_label})
