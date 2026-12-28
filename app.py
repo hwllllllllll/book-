@@ -941,10 +941,33 @@ def make_package_id(kind, orders_df):
     code = uuid.uuid4().hex[:4].upper()
     return f"{prefix}-{now.strftime('%m%d-%H%M')}-{code}"
 
+def package_book_counts(pkg_df):
+    return pkg_df["book_name"].fillna("未填写书名").value_counts(sort=False).sort_index()
+
+
+def render_package_books(pkg_df):
+    import html
+
+    st.markdown("**📚 包裹内容**")
+    rows = []
+    for book, count in package_book_counts(pkg_df).items():
+        qty = f"×{count}"
+        if count > 1:
+            qty = f"<strong>{qty}</strong>"
+        rows.append(
+            '<li style="display:flex;align-items:baseline;gap:0.75rem;'
+            'padding:0.35rem 0;border-bottom:1px solid rgba(128,128,128,0.22)">'
+            f'<span style="flex:1;min-width:0;overflow-wrap:anywhere">{html.escape(str(book))}</span>'
+            f'<span style="white-space:nowrap;font-variant-numeric:tabular-nums">{qty}</span></li>'
+        )
+    st.markdown('<ul style="list-style:none;margin:0;padding:0">' + "".join(rows) + "</ul>",
+                unsafe_allow_html=True)
+
+
 def package_summary(pkg_df):
     """Human-readable package contents for the package-management page."""
     books = []
-    for book, n in pkg_df.groupby("book_name").size().items():
+    for book, n in package_book_counts(pkg_df).items():
         books.append(f"{book} ×{int(n)}")
     buyers = [str(x) for x in pkg_df.get("buyer_name", pd.Series(dtype=str)).dropna().unique() if str(x).strip()]
     return "；".join(books), "、".join(buyers), len(pkg_df)
@@ -2262,7 +2285,7 @@ if tab5:
             if waiting_ids:
                 for pkg_id in waiting_ids:
                     g = pack_df[pack_df["package_id"] == pkg_id].copy()
-                    books_text, buyers_text, count = package_summary(g)
+                    _, buyers_text, count = package_summary(g)
                     stage = package_stage(g)
 
                     with st.container(border=True):
@@ -2271,7 +2294,7 @@ if tab5:
                         with c1:
                             st.metric("本数", f"{count} 本")
                         with c2:
-                            st.markdown(f"**📚 包裹内容**\n\n{books_text}")
+                            render_package_books(g)
                         with c3:
                             st.markdown(f"**👤 买家**\n\n{buyers_text or '—'}")
 
@@ -2320,7 +2343,7 @@ if tab5:
             if transit_ids:
                 for pkg_id in transit_ids:
                     g = pack_df[pack_df["package_id"] == pkg_id].copy()
-                    books_text, buyers_text, count = package_summary(g)
+                    _, buyers_text, count = package_summary(g)
                     freight = pd.to_numeric(g.get("shipping_fee", 0), errors="coerce").fillna(0).sum()
 
                     with st.container(border=True):
@@ -2330,7 +2353,7 @@ if tab5:
                             st.metric("本数", f"{count} 本")
                             st.metric("总邮费", f"HK$ {freight:.2f}")
                         with c2:
-                            st.markdown(f"**📚 包裹内容**\n\n{books_text}")
+                            render_package_books(g)
                         with c3:
                             st.markdown(f"**👤 买家**\n\n{buyers_text or '—'}")
 
