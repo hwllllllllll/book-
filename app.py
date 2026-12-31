@@ -23,7 +23,8 @@ supabase: Client = get_supabase()
 
 
 SHOPS = ["大号", "小号"]
-PURCHASE_VENDORS = ["博客來", "金石堂", "官網", "bluelady", "城品", "读册生活"]
+PURCHASE_VENDORS = ["博客來", "金石堂", "官網", "bluelady", "城品", "读册生活", "绯沁"]
+FEIQIN_RATE = 0.853  # 绯沁按人民币付款，沿用采购栏的港币存储格式
 ORDER_FEATURE_SQL = """alter table public.orders
   add column if not exists shipping_notified_at timestamptz,
   add column if not exists purchase_vendor text;
@@ -1893,6 +1894,7 @@ if tab2:
                 
                 with st.form("spot_batch_form"):
                     spot_vendor = st.selectbox("下單平台", PURCHASE_VENDORS, index=None, placeholder="選擇本批下單地方", key="spot_purchase_vendor")
+                    st.caption("绯沁请填人民币，其他平台填港币。绯沁按 HK$1 = ¥0.853 换算存入港币成本栏。")
                     spot_total_cost = st.number_input("这批勾选现货的【我方总采购成本】", min_value=0.0, format="%.2f", help="输入供应商账单总价，系统会自动平摊到这些书的成本中")
                     
                     if st.form_submit_button("⚡ 确认现货已下单并平摊成本", type="primary", disabled=not ORDER_FEATURES_READY):
@@ -1900,6 +1902,8 @@ if tab2:
                             st.error("請先選擇下單平台。")
                             st.stop()
                         target_ids = selected_rows["订单编号"].tolist()
+                        if spot_vendor == "绯沁":
+                            spot_total_cost /= FEIQIN_RATE
                         split_cost = spot_total_cost / len(target_ids) if len(target_ids) > 0 else 0.0
                         
                         # 新包裹号不再使用“最早下单时间”，改为“创建时间 + 短码”，避免同一分钟多个包裹撞号。
@@ -2050,6 +2054,7 @@ if tab3:
                     pre_vendor = st.selectbox("下單平台", PURCHASE_VENDORS, index=None, placeholder="選擇本批下單地方", key="pre_purchase_vendor")
                     pre_order_date = st.date_input('向平台采购下单日期', value=hk_today(), max_value=hk_today(), key='pre_order_date')
                     st.caption(f'本批截止：{pre_order_date + datetime.timedelta(days=15):%Y-%m-%d}（采购日期加 15 天）')
+                    st.caption("绯沁请填人民币，其他平台填港币。绯沁按 HK$1 = ¥0.853 换算存入港币成本栏。")
                     pre_total_cost = st.number_input("这批勾选预售书的【我方总采购成本】", min_value=0.0, format="%.2f", help="输入总价，系统会自动平摊")
                     
                     if st.form_submit_button("⚡ 确认预售已下单并平摊成本", type="primary", disabled=not (ORDER_FEATURES_READY and DISPATCH_READY)):
@@ -2070,6 +2075,8 @@ if tab3:
                             target_ids = orig_ids[:actual_qty]
                             all_target_ids.extend(target_ids)
                         
+                        if pre_vendor == "绯沁":
+                            pre_total_cost /= FEIQIN_RATE
                         split_pc = pre_total_cost / len(all_target_ids) if len(all_target_ids) > 0 else 0.0
                         
                         # 新包裹号不再使用“最早下单时间”，改为“创建时间 + 短码”。
@@ -2419,7 +2426,16 @@ if tab6:
         def cash_money(value):
             return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         booked_income = cash_money(df["price_sell"].sum())
-        purchases = cash_money(df["price_buy"].sum())
+        finance_df = df.copy()
+        if "purchase_vendor" in finance_df:
+            feiqin = finance_df["purchase_vendor"].eq("绯沁")
+            if feiqin.any():
+                # 仅调整报表副本，人民币实付不随港币汇率浮动。
+                finance_df["price_buy"] = finance_df["price_buy"].astype(float)
+                paid_cny = finance_df.loc[feiqin, "price_buy"] * FEIQIN_RATE
+                finance_df.loc[feiqin, "price_buy"] = paid_cny / cash_rate
+                st.caption(f"绯沁采购实付 ¥{paid_cny.sum():,.2f}，下方港币合计按当前汇率折算。")
+        purchases = cash_money(finance_df["price_buy"].sum())
         freight = cash_money(df["shipping_fee"].sum())
         booked_paid = cash_money((purchases + freight) * Decimal(str(cash_rate)))
         st.caption(f"全部订单合计（含未发货）：登记货款 ¥{booked_income:,.2f}；已登记采购 HK${purchases:,.2f}、海外运费 HK${freight:,.2f}。")
@@ -2470,9 +2486,9 @@ if tab6:
         
         # 🚀 核心逻辑 1：根据发货状态过滤
         if "已确认盈利" in scope:
-            calc_df = df[df["status"].isin(["卖家已发货", "已完结"])].copy()
+            calc_df = finance_df[finance_df["status"].isin(["卖家已发货", "已完结"])].copy()
         else:
-            calc_df = df.copy()
+            calc_df = finance_df.copy()
             
         # 🚀 核心逻辑 2：根据现货/预售过滤
         if stock_filter != "全部":
